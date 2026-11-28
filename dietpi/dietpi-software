@@ -7051,9 +7051,9 @@ _EOF_
 			G_EXEC mkdir -p /mnt/dietpi_userdata/node-red
 
 			# User
+			# - Since v10.10, no sudo permissions are granted anymore, aligned with Node-RED and Raspberry Pi OS.
+			#   Existing /etc/sudoers.d/nodered files are kept on reinstalls, and admins can allow specific commands there, e.g. "nodered ALL=NOPASSWD: /usr/sbin/reboot, /usr/sbin/poweroff".
 			Create_User -G dialout,gpio,i2c,spi -d /mnt/dietpi_userdata/node-red nodered
-			# - Allow sudo calls
-			G_EXEC eval 'echo '\''nodered ALL=NOPASSWD: ALL'\'' > /etc/sudoers.d/nodered'
 
 			# Permissions
 			G_EXEC chown -R nodered:nodered /mnt/dietpi_userdata/node-red
@@ -7068,6 +7068,47 @@ _EOF_
 			(( $G_HW_ARCH == 1 )) && G_EXEC eval 'echo '\''omit=optional'\'' > .npmrc'
 			G_EXEC_OUTPUT=1 G_EXEC setpriv --re{u,g}id='nodered' --clear-groups --reset-env -- npm i --cache "$cache" --no-audit 'node-red@latest'
 			G_EXEC rm -R "$cache"
+
+			# Config: On fresh installs only, create the settings file from the upstream template, password protect the editor and admin API, and enable HTTPS with a self-signed certificate
+			if [[ ! -f 'settings.js' ]]
+			then
+				G_DIETPI-NOTIFY 2 'Generating a self-signed HTTPS certificate for Node-RED ...'
+				# - Add localhost for local clients, like the node-red-admin CLI
+				openssl req -reqexts SAN -subj '/CN=DietPi Node-RED' -config <(cat /etc/ssl/openssl.cnf <(echo -ne "[SAN]\nsubjectAltName=DNS:$(</etc/hostname),IP:$(G_GET_NET ip),DNS:localhost,IP:127.0.0.1\nbasicConstraints=CA:TRUE,pathlen:0"))\
+					-x509 -days 7200 -sha256 -extensions SAN -out cert.pem\
+					-newkey ec:<(openssl ecparam -name prime256v1) -noenc -keyout privkey.pem || exit 1
+				G_EXEC chown nodered:nodered cert.pem privkey.pem
+
+				# Use the global software password for the "admin" user
+				local hash=$(setpriv --re{u,g}id='nodered' --clear-groups --reset-env -- node_modules/.bin/node-red-admin hash-pw <<< "$GLOBAL_PW")
+				hash=${hash#Password: }
+				[[ $hash == '$2'[aby]'$'* ]] || { G_DIETPI-NOTIFY 1 'Failed to generate the Node-RED admin password hash. Aborting ...'; exit 1; }
+
+				G_EXEC install -o nodered -g nodered -m 0600 node_modules/node-red/settings.js settings.js
+				G_EXEC sed --follow-symlinks -i '/^module\.exports[[:blank:]]*=[[:blank:]]*{/r /dev/stdin' settings.js << _EOF_
+    // DietPi: Password protect the editor and admin API. The initial password is the global software password. To change it, generate a new hash via "node-red-admin hash-pw".
+    // See: https://nodered.org/docs/user-guide/runtime/securing-node-red#editor--admin-api-security
+    adminAuth: {
+        type: "credentials",
+        users: [{
+            username: "admin",
+            password: "$hash",
+            permissions: "*"
+        }]
+    },
+
+    // DietPi: Enable HTTPS with a self-signed certificate. Replace the files to use a trusted certificate, or remove this block to use plain HTTP, e.g. behind a reverse proxy.
+    https: {
+        key: require("fs").readFileSync("/mnt/dietpi_userdata/node-red/privkey.pem"),
+        cert: require("fs").readFileSync("/mnt/dietpi_userdata/node-red/cert.pem")
+    },
+_EOF_
+				unset -v hash
+
+				# Point the node-red-admin CLI to HTTPS
+				G_EXEC install -d -o nodered -g nodered .node-red
+				G_EXEC install -o nodered -g nodered -m 0600 /dev/stdin .node-red/.cli-config.json <<< '{"target": "https://127.0.0.1:1880"}'
+			fi
 			G_EXEC cd "$G_WORKING_DIR"
 
 			# Service
@@ -7082,11 +7123,18 @@ User=nodered
 WorkingDirectory=/mnt/dietpi_userdata/node-red
 ExecStart=/mnt/dietpi_userdata/node-red/node_modules/.bin/node-red -u /mnt/dietpi_userdata/node-red
 
+# Hardening
+# - Options which imply NoNewPrivileges=yes are not used, since it breaks sudo rules and binaries with file capabilities, like ping.
+# - Many nodes and flows require access to devices, sysfs and various network protocols.
+ProtectSystem=full
+
 [Install]
 WantedBy=multi-user.target
 _EOF_
-			# CLI alias
-			echo 'alias node-red-admin='\''sudo -u nodered /mnt/dietpi_userdata/node-red/node_modules/.bin/node-red-admin'\' > /etc/bashrc.d/dietpi-node-red.sh
+			# CLI alias: Trust the self-signed certificate, if present
+			local ca=
+			[[ -f '/mnt/dietpi_userdata/node-red/cert.pem' ]] && ca='NODE_EXTRA_CA_CERTS=/mnt/dietpi_userdata/node-red/cert.pem '
+			echo "alias node-red-admin='sudo -u nodered ${ca}/mnt/dietpi_userdata/node-red/node_modules/.bin/node-red-admin'" > /etc/bashrc.d/dietpi-node-red.sh
 		fi
 
 		if To_Install mosquitto mosquitto
