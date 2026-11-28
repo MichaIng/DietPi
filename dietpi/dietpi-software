@@ -10876,14 +10876,20 @@ _EOF_
 		if To_Install allogui
 		then
 			# Download
-			Download_Install 'https://github.com/MichaIng/DietPi-AlloGUI/archive/v15.tar.gz'
-			G_EXEC mv DietPi-AlloGUI-15 allo
+			Download_Install 'https://github.com/MichaIng/DietPi-AlloGUI/archive/v15.1.tar.gz'
+			G_EXEC mv DietPi-AlloGUI-15.1 allo
+
+			# User: Member of "audio" group for mixer controls
+			Create_User -G audio allo
 
 			# Permissions
 			G_EXEC chmod -R 'o=,g-w' allo
-			G_EXEC chgrp -R www-data allo
+			G_EXEC chgrp -R allo allo
 			G_EXEC chmod -R 'g=' allo/storage allo/bootstrap/cache
-			G_EXEC find allo/{storage,bootstrap/cache} -type d -exec chown www-data {} +
+			G_EXEC find allo/{storage,bootstrap/cache} -type d -exec chown allo {} +
+			# - Webserver requires access to public directory only
+			G_EXEC chmod 'o=x' allo
+			G_EXEC chmod -R 'o=rX' allo/public
 
 			# Create database when missing, else reapply random database password
 			local db_password=$(tr -dc '[:alnum:]' < /dev/random | head -c32)
@@ -10906,11 +10912,62 @@ _EOF_
 			[[ -d '/opt/allo' ]] && G_EXEC rm -R /opt/allo
 			G_EXEC mv allo /opt
 
-			# Grant sudo permissions
-			G_EXEC eval 'echo '\''www-data ALL=NOPASSWD: ALL'\'' > /etc/sudoers.d/allo'
+			# Grant sudo permissions for root helper script only
+			G_EXEC eval 'echo '\''allo ALL=NOPASSWD: /opt/allo/bin/allo-root'\'' > /etc/sudoers.d/allo'
 
 			# Link to webroot
 			G_EXEC ln -snf /opt/allo/public /var/www/allo
+
+			# PHP-FPM pool: Run as dedicated user with a single on-demand worker
+			cat << '_EOF_' > "/etc/php/$PHP_VERSION/fpm/pool.d/allo.conf" || exit 1
+[allo]
+user = allo
+group = allo
+listen = /run/php/php-allo.sock
+listen.owner = www-data
+listen.group = www-data
+listen.mode = 0600
+pm = ondemand
+pm.max_children = 1
+pm.process_idle_timeout = 60s
+env[PATH] = /usr/local/bin:/usr/bin
+_EOF_
+			# Webserver: Pass Allo GUI PHP scripts to its PHP-FPM pool
+			if (( ${aSOFTWARE_INSTALL_STATE[apache]} > 0 ))
+			then
+				G_DIETPI-NOTIFY 2 'Apache webserver found, enabling Allo GUI specific configuration.'
+				cat << '_EOF_' > /etc/apache2/conf-available/dietpi-allo.conf || exit 1
+<LocationMatch "^/allo/.+\.php(/|$)">
+	SetHandler "proxy:unix:/run/php/php-allo.sock|fcgi://allo"
+</LocationMatch>
+_EOF_
+				G_EXEC a2enconf dietpi-allo
+
+			elif (( ${aSOFTWARE_INSTALL_STATE[lighttpd]} > 0 ))
+			then
+				G_DIETPI-NOTIFY 2 'Lighttpd webserver found, enabling Allo GUI specific configuration.'
+				cat << '_EOF_' > /etc/lighttpd/conf-available/99-dietpi-allo.conf || exit 1
+$HTTP["url"] =~ "^/allo/" {
+	fastcgi.server = ( ".php" => ((
+		"socket" => "/run/php/php-allo.sock",
+		"broken-scriptfilename" => "enable"
+	)))
+}
+_EOF_
+				[[ -f '/etc/lighttpd/conf-enabled/99-dietpi-allo.conf' ]] || G_EXEC lighty-enable-mod dietpi-allo
+
+			elif (( ${aSOFTWARE_INSTALL_STATE[nginx]} > 0 ))
+			then
+				G_DIETPI-NOTIFY 2 'Nginx webserver found, enabling Allo GUI specific configuration.'
+				cat << '_EOF_' > /etc/nginx/sites-dietpi/dietpi-allo.conf || exit 1
+location ^~ /allo/ {
+	location ~ \.php(?:$|/) {
+		include snippets/fastcgi-php.conf;
+		fastcgi_pass unix:/run/php/php-allo.sock;
+	}
+}
+_EOF_
+			fi
 
 			# Redirect to web interface by default
 			G_EXEC rm -f /var/www/index\.*
@@ -14959,6 +15016,17 @@ _EOF_
 			G_EXEC rm -Rf /var/www/allo
 			[[ -d '/opt/allo' ]] && G_EXEC rm -R /opt/allo
 			[[ -f '/etc/sudoers.d/allo' ]] && G_EXEC rm /etc/sudoers.d/allo
+			# PHP-FPM pool
+			G_EXEC rm -f /etc/php/*/fpm/pool.d/allo.conf
+			# Webserver configs
+			command -v a2disconf > /dev/null && a2disconf dietpi-allo
+			[[ -f '/etc/apache2/conf-available/dietpi-allo.conf' ]] && G_EXEC rm /etc/apache2/conf-available/dietpi-allo.conf
+			command -v lighty-disable-mod > /dev/null && lighty-disable-mod dietpi-allo
+			[[ -f '/etc/lighttpd/conf-available/99-dietpi-allo.conf' ]] && G_EXEC rm /etc/lighttpd/conf-available/99-dietpi-allo.conf
+			[[ -f '/etc/nginx/sites-dietpi/dietpi-allo.conf' ]] && G_EXEC rm /etc/nginx/sites-dietpi/dietpi-allo.conf
+			# User
+			getent passwd allo > /dev/null && G_EXEC userdel allo
+			getent group allo > /dev/null && G_EXEC groupdel allo
 			# Database
 			Remove_Database allo
 			# Mark full version as uninstalled
