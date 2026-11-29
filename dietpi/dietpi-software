@@ -10387,9 +10387,85 @@ _EOF_
 			G_EXEC ln -s /var/log/roonserver /mnt/dietpi_userdata/roonserver/RoonServer/Logs
 			G_EXEC ln -s /var/log/roonserver /mnt/dietpi_userdata/roonserver/RAATServer/Logs
 
-			# User: Grant sudo permissions to create a mount point and mount SMB shares
+			# User
 			Create_User -G dietpi,audio -d /mnt/dietpi_userdata/roonserver roonserver
-			G_EXEC eval 'echo '\''roonserver ALL=NOPASSWD:SETENV: /bin/mkdir -p /mnt/RoonStorage_*, /sbin/mount.cifs'\'' > /etc/sudoers.d/roonserver'
+
+			# CIFS mount helper: Roon mounts SMB shares as root via mount.cifs, which requires root privileges. Instead of allowing the service user to run mount.cifs and mkdir with arbitrary arguments, install a wrapper which validates the input, forces the mount target, owner and safe options, and is the only command the service user may run via sudo. It is configured below via Roon's "smb_mount_command" and "smb_umount_command" settings.
+			cat << '_EOF_' > /usr/local/sbin/dietpi-roonserver-cifs || exit 1
+#!/bin/dash
+# DietPi: privileged CIFS helper for Roon Server. Invoked via sudo as configured in
+# the Roon "smb_mount_command" / "smb_umount_command" settings. Validates all input,
+# forces the mount target, owner and safe options, before calling mount.cifs/umount.
+RUID='__UID__'
+RGID='__GID__'
+umask 022
+fail(){ echo "dietpi-roonserver-cifs: $1" >&2; exit 2; }
+valid_target(){
+	case $1 in /mnt/RoonStorage_*) h=${1#/mnt/RoonStorage_};; *) return 1;; esac
+	[ "${#h}" = 40 ] || return 1
+	case $h in *[!0-9a-f]*) return 1;; esac
+}
+action=$1
+[ "$#" -ge 1 ] && shift
+case $action in
+	mount)
+		[ "$#" = 4 ] || fail 'invalid argument count'
+		src=$1 target=$2 flag=$3 opts=$4
+		[ "$flag" = '-o' ] || fail 'expected -o'
+		case $src in //?*);; *) fail 'invalid source';; esac
+		valid_target "$target" || fail 'invalid mount target'
+		safe=''
+		OIFS=$IFS IFS=','
+		for t in $opts
+		do
+			case $t in
+				guest|ro|rw|nounix|soft|hard|serverino|mapposix) safe="$safe,$t";;
+				iocharset=*|echo_interval=*|actimeo=*|vers=*|sec=*|user=*|username=*|domain=*|workgroup=*)
+					case $t in *[!A-Za-z0-9=._-]*);; *) safe="$safe,$t";; esac;;
+				*) :;;
+			esac
+		done
+		IFS=$OIFS
+		/usr/bin/mkdir -p "$target" || fail 'could not create mount target'
+		/usr/sbin/mount.cifs "$src" "$target" -o "nosuid,nodev,uid=$RUID,gid=$RGID$safe" && exit 0
+		rc=$?
+		/usr/bin/rmdir "$target" 2> /dev/null
+		exit "$rc"
+		;;
+	umount)
+		target=''
+		for a in "$@"
+		do
+			case $a in
+				-l|-f|-r|-lf|-fl);;
+				-*) fail 'unexpected option';;
+				*) [ -z "$target" ] || fail 'too many arguments'; target=$a;;
+			esac
+		done
+		[ -n "$target" ] || fail 'no mount target'
+		valid_target "$target" || fail 'invalid mount target'
+		/usr/bin/umount -l "$target" || exit "$?"
+		/usr/bin/rmdir "$target" 2> /dev/null
+		exit 0
+		;;
+	*) fail 'unknown action';;
+esac
+_EOF_
+			G_EXEC sed --follow-symlinks -i "s/__UID__/$(id -u roonserver)/;s/__GID__/$(id -g roonserver)/" /usr/local/sbin/dietpi-roonserver-cifs
+			G_EXEC chown 0:0 /usr/local/sbin/dietpi-roonserver-cifs
+			G_EXEC chmod 0755 /usr/local/sbin/dietpi-roonserver-cifs
+
+			# Allow the service user to run only the wrapper via sudo, passing the CIFS password through the PASSWD environment variable
+			cat << '_EOF_' > /etc/sudoers.d/roonserver || exit 1
+roonserver ALL=(root) NOPASSWD: /usr/local/sbin/dietpi-roonserver-cifs
+Defaults!/usr/local/sbin/dietpi-roonserver-cifs env_keep += "PASSWD"
+_EOF_
+			G_EXEC chmod 0440 /etc/sudoers.d/roonserver
+
+			# Point Roon at the wrapper. The files are owned by the service user via the recursive chown below.
+			G_EXEC mkdir -p /mnt/dietpi_userdata/roonserver/RoonServer/Settings
+			echo 'sudo -n /usr/local/sbin/dietpi-roonserver-cifs mount' > /mnt/dietpi_userdata/roonserver/RoonServer/Settings/smb_mount_command || exit 1
+			echo 'sudo -n /usr/local/sbin/dietpi-roonserver-cifs umount' > /mnt/dietpi_userdata/roonserver/RoonServer/Settings/smb_umount_command || exit 1
 
 			# Permissions
 			G_EXEC chmod 0755 /opt/roonserver
@@ -10412,7 +10488,12 @@ Environment=ROON_ID_DIR=/mnt/dietpi_userdata/roonserver
 ExecStart=/opt/roonserver/start.sh
 
 # Hardening
-PrivateTmp=true
+# - Options which imply NoNewPrivileges=yes are not used, since the service user needs to gain privileges via sudo to mount SMB shares.
+ProtectSystem=strict
+ProtectHome=1
+PrivateTmp=1
+ProtectControlGroups=1
+ReadWritePaths=-/opt/roonserver -/mnt -/media
 
 [Install]
 WantedBy=multi-user.target
@@ -14194,6 +14275,7 @@ _EOF_
 		then
 			Remove_Service roonserver 1 1
 			[[ -f '/etc/sudoers.d/roonserver' ]] && G_EXEC rm /etc/sudoers.d/roonserver
+			[[ -f '/usr/local/sbin/dietpi-roonserver-cifs' ]] && G_EXEC rm /usr/local/sbin/dietpi-roonserver-cifs
 			[[ -d '/opt/roonserver' ]] && G_EXEC rm -R /opt/roonserver
 			[[ -d '/var/log/roonserver' ]] && G_EXEC rm -R /var/log/roonserver
 			[[ -d '/mnt/dietpi_userdata/roonserver' ]] && G_EXEC rm -R /mnt/dietpi_userdata/roonserver
