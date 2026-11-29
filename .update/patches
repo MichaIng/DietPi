@@ -412,7 +412,7 @@ Patch_8_16()
 {
 	if [[ $G_HW_MODEL =~ ^78|80$ && -f '/boot/dietpiEnv.txt' ]]
 	then
-		if systemctl -q is-enabled 'serial-getty@ttyS2'
+		if systemctl -q is-enabled 'serial-getty@ttyS2' 2> /dev/null
 		then
 			G_DIETPI-NOTIFY 2 'Fixing UART console on ttyFIQ0 instead of ttyS2'
 			G_EXEC sed --follow-symlinks -i '/^consoleargs=console=ttyS2,1500000 console=tty1$/c\consoleargs=console=ttyFIQ0,1500000 console=tty1' /boot/dietpiEnv.txt
@@ -539,7 +539,7 @@ Patch_8_16()
 Patch_8_17()
 {
 	# https://dietpi.com/forum/t/cron-service-is-masked/16544
-	[[ $(systemctl is-enabled cron) == 'masked' ]] && G_EXEC systemctl unmask cron
+	[[ $(systemctl is-enabled cron 2> /dev/null) == 'masked' ]] && G_EXEC systemctl unmask cron
 
 	# RPi
 	if (( $G_HW_MODEL < 10 ))
@@ -790,9 +790,9 @@ Patch_8_23()
 	# ADS-B Feeder used to install two service files that aren't needed: https://github.com/MichaIng/DietPi/pull/6661
 	if [[ -f '/boot/dietpi/.installed' ]] && grep -q '^[[:blank:]]*aSOFTWARE_INSTALL_STATE\[141\]=2' /boot/dietpi/.installed
 	then
-		systemctl -q is-enabled adsb-update.timer && G_EXEC systemctl --no-reload disable --now adsb-update.timer
+		systemctl -q is-enabled adsb-update.timer 2> /dev/null && G_EXEC systemctl --no-reload disable --now adsb-update.timer
 		[[ -f '/etc/systemd/system/adsb-update.timer' ]] && G_EXEC rm /etc/systemd/system/adsb-update.timer
-		systemctl -q is-enabled adsb-update && G_EXEC systemctl --no-reload disable --now adsb-update
+		systemctl -q is-enabled adsb-update 2> /dev/null && G_EXEC systemctl --no-reload disable --now adsb-update
 		[[ -f '/etc/systemd/system/adsb-update.service' ]] && G_EXEC rm /etc/systemd/system/adsb-update.service
 	fi
 }
@@ -2222,7 +2222,7 @@ Patch_10_1()
 		[[ -d '/boot/dtb' ]] || G_EXEC_OUTPUT=1 G_EXEC dpkg-reconfigure -f noninteractive linux-image-current-rockchip64
 		G_EXEC_OUTPUT=1 G_EXEC /boot/dietpi/func/dietpi-set_hardware flash-u-boot-mmc
 		G_EXEC sed --follow-symlinks -i 's/ttyFIQ0/ttyS2/' /boot/dietpiEnv.txt
-		if systemctl -q is-enabled serial-getty@ttyFIQ0
+		if systemctl -q is-enabled serial-getty@ttyFIQ0 2> /dev/null
 		then
 			G_EXEC_OUTPUT=1 G_EXEC /boot/dietpi/func/dietpi-set_hardware serialconsole 0 ttyFIQ0
 			G_EXEC_OUTPUT=1 G_EXEC /boot/dietpi/func/dietpi-set_hardware serialconsole 1 ttyS2
@@ -3031,6 +3031,28 @@ Patch_10_9()
 
 Patch_10_10()
 {
+	# DietPi runtime directory: Make it writable by root only
+	G_DIETPI-NOTIFY 2 'Updating permissions of DietPi runtime directory /run/dietpi'
+	# - Apply mode 0755 and root ownership via updated tmpfiles.d config
+	G_EXEC systemd-tmpfiles --create /etc/tmpfiles.d/dietpi.conf
+	# - Remove known flag files which are not regular files owned by root. They are recreated by root when needed.
+	local f
+	for f in /run/dietpi/.{update_available,apt_updates,live_patches}
+	do
+		[[ -e $f || -L $f ]] || continue
+		[[ ! -L $f && -f $f && $(stat -c '%u:%g' "$f") == '0:0' ]] && continue
+		G_EXEC rm -R "$f"
+	done
+	# - The MOTD file contained the MOTD script, which is now evaluated by dietpi-motd.service, storing the resulting message only. Remove it in any case.
+	[[ -e '/run/dietpi/.dietpi_motd' || -L '/run/dietpi/.dietpi_motd' ]] && G_EXEC rm -R /run/dietpi/.dietpi_motd
+
+	# Migrate MOTD download from daily cron job to dedicated service and timer
+	if [[ ! -f '/boot/dietpi/.dietpi-banner' ]] || grep -q '^[[:blank:]]*aENABLED\[motd\]=1' /boot/dietpi/.dietpi-banner
+	then
+		G_DIETPI-NOTIFY 2 'Enabling DietPi-MOTD service and timer'
+		G_EXEC systemctl --no-reload enable --now dietpi-motd.service dietpi-motd.timer
+	fi
+
 	# Software updates, migrations and patches
 	if [[ -f '/boot/dietpi/.installed' ]]
 	then
@@ -3049,6 +3071,25 @@ Patch_10_10()
 	end
 end
 _EOF_
+		fi
+
+		# Allo GUI: Reinstall to run it with dedicated user and PHP-FPM pool
+		if grep -q '^[[:blank:]]*aSOFTWARE_INSTALL_STATE\[allogui\]=2' /boot/dietpi/.installed
+		then
+			G_DIETPI-NOTIFY 2 'Scheduling Allo GUI reinstall to run it with dedicated user and PHP-FPM pool'
+			G_EXEC eval 'echo allogui >> /var/lib/dietpi/dietpi-update_reinstalls'
+
+			# Squeezelite: Migrate settings applied by Allo GUI to the systemd unit into its command-line arguments, which Allo GUI v15.1 uses
+			if [[ -f '/etc/default/squeezelite' ]] && grep -q '^ExecStart=/usr/bin/squeezelite -a ' /lib/systemd/system/squeezelite.service 2> /dev/null
+			then
+				G_DIETPI-NOTIFY 2 'Migrating Squeezelite command-line arguments from systemd unit to /etc/default/squeezelite'
+				local args=$(sed -n '/^ExecStart=/{s/^ExecStart=\/usr\/bin\/squeezelite //p;q}' /lib/systemd/system/squeezelite.service)
+				args=${args//\'}
+				G_CONFIG_INJECT 'ARGS=' "ARGS='-W $args'" /etc/default/squeezelite
+				# shellcheck disable=SC2016
+				G_EXEC sed -i '/^ExecStart=/c\ExecStart=/usr/bin/squeezelite $ARGS' /lib/systemd/system/squeezelite.service
+				G_EXEC systemctl daemon-reload
+			fi
 		fi
 
 		# Pi-hole v6 migration
@@ -3102,6 +3143,63 @@ _EOF_
 \nWe detected a webserver and/or PHP installation on your system, but no dependant among installed dietpi-software options.
 \nIf you are sure that you do not require the webserver and/or PHP anymore, you can select them for uninstall below. Use the space bar to (de)select the ones which shall be uninstalled:' && /boot/dietpi/dietpi-software uninstall $G_WHIP_RETURNED_VALUE
 				fi
+			fi
+		fi
+
+		# Node-RED: Offer to password protect the editor and admin API, if not done yet, aligned with fresh installs
+		if [[ -f '/mnt/dietpi_userdata/node-red/node_modules/.bin/node-red-admin' ]] && grep -q '^[[:blank:]]*aSOFTWARE_INSTALL_STATE\[nodered\]=2' /boot/dietpi/.installed && ! grep -Eqs '^[[:blank:]]*["'\'']?adminAuth["'\'']?[[:blank:]]*:' /mnt/dietpi_userdata/node-red/settings.js
+		then
+			if G_WHIP_DEFAULT_ITEM='yes' G_WHIP_BUTTON_OK_TEXT='Protect' G_WHIP_BUTTON_CANCEL_TEXT='Skip' G_WHIP_YESNO "[ INFO ] Node-RED editor password protection
+\nOn fresh installs, the Node-RED editor and admin API are now password protected by default, as recommended by Node-RED. Your instance does not have a login set up yet.
+\nWe recommend to set it up now, with username \"admin\" and your global software password as password. The previous settings file will be kept as /mnt/dietpi_userdata/node-red/settings.js.bak.
+\nNB: Everyone and everything which uses the editor or admin API needs to log in then, including the node-red-admin CLI and scripts which deploy flows. Flow endpoints (HTTP In nodes) and dashboards are not affected.
+\nIf you skip this, you can set it up manually later: https://nodered.org/docs/user-guide/runtime/securing-node-red
+\nDo you want to password protect the Node-RED editor and admin API now?"
+			then
+				G_DIETPI-NOTIFY 2 'Password protecting the Node-RED editor and admin API with the global software password ...'
+				local password=
+				[[ -f '/var/lib/dietpi/dietpi-software/.GLOBAL_PW.bin' ]] && password=$(openssl enc -d -a -md sha256 -aes-256-cbc -iter 10000 -salt -pass pass:'DietPiRocks!' -in /var/lib/dietpi/dietpi-software/.GLOBAL_PW.bin)
+				[[ $password ]] || password='dietpi'
+				local hash=$(setpriv --re{u,g}id='nodered' --clear-groups --reset-env -- /mnt/dietpi_userdata/node-red/node_modules/.bin/node-red-admin hash-pw <<< "$password")
+				unset -v password
+				hash=${hash#Password: }
+
+				# Create the settings file from the upstream template, if Node-RED has not been started yet
+				[[ -f '/mnt/dietpi_userdata/node-red/settings.js' ]] || G_EXEC install -o nodered -g nodered -m 0600 /mnt/dietpi_userdata/node-red/node_modules/node-red/settings.js /mnt/dietpi_userdata/node-red/settings.js
+
+				# shellcheck disable=SC2016
+				if [[ $hash != '$2'[aby]'$'* ]]
+				then
+					G_DIETPI-NOTIFY 1 'Failed to generate the password hash. Please follow the guide to enable it manually: https://nodered.org/docs/user-guide/runtime/securing-node-red'
+
+				elif ! grep -q '^module\.exports[[:blank:]]*=[[:blank:]]*{' /mnt/dietpi_userdata/node-red/settings.js
+				then
+					G_DIETPI-NOTIFY 1 'Unexpected format of /mnt/dietpi_userdata/node-red/settings.js. Please follow the guide to enable it manually: https://nodered.org/docs/user-guide/runtime/securing-node-red'
+				else
+					G_EXEC cp -a /mnt/dietpi_userdata/node-red/settings.js{,.bak}
+					G_EXEC sed --follow-symlinks -i '/^module\.exports[[:blank:]]*=[[:blank:]]*{/r /dev/stdin' /mnt/dietpi_userdata/node-red/settings.js << _EOF_
+    // DietPi: Password protect the editor and admin API. The initial password is the global software password. To change it, generate a new hash via "node-red-admin hash-pw".
+    // See: https://nodered.org/docs/user-guide/runtime/securing-node-red#editor--admin-api-security
+    adminAuth: {
+        type: "credentials",
+        users: [{
+            username: "admin",
+            password: "$hash",
+            permissions: "*"
+        }]
+    },
+_EOF_
+					# Failsafe: Restore the backup if the result is invalid
+					if node --check /mnt/dietpi_userdata/node-red/settings.js
+					then
+						G_WHIP_MSG '[ INFO ] The Node-RED editor is now password protected
+\nLog in with username "admin" and your global software password. To change the password, generate a new hash via "node-red-admin hash-pw", and replace the one in /mnt/dietpi_userdata/node-red/settings.js.'
+					else
+						G_DIETPI-NOTIFY 1 'The edited settings file is invalid, restoring the previous one. Please follow the guide to enable it manually: https://nodered.org/docs/user-guide/runtime/securing-node-red'
+						G_EXEC mv /mnt/dietpi_userdata/node-red/settings.js{.bak,}
+					fi
+				fi
+				unset -v hash
 			fi
 		fi
 	fi

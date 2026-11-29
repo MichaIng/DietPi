@@ -206,6 +206,7 @@ Process_Software()
 			'netdata') aSERVICES[$i]='netdata' aTCP[$i]='19999';;
 			'nextcloud') aCOMMANDS[$i]='sudo -u www-data php /var/www/nextcloud/occ status && curl -sSf '\''http://127.0.0.1/nextcloud/status.php'\'' && echo';;
 			'nextcloudtalk') aSERVICES[$i]='coturn' aTCP[$i]=3478 aUDP[$i]=3478;;
+			'nextexplorer') aSERVICES[$i]='nextexplorer' aTCP[$i]='5173' aCOMMANDS[$i]='curl -sSf '\''http://127.0.0.1:5173/healthz'\'' | grep '\''"status":"ok"'\';;
 			'nfsclient') aCOMMANDS[$i]='mount.nfs -V';;
 			'nfsserver') aSERVICES[$i]='nfs-kernel-server' aTCP[$i]='2049';;
 			'nginx') aSERVICES[$i]='nginx' aTCP[$i]='80';;
@@ -510,7 +511,7 @@ then
 	# PrivateUsers causes "Failed to set up user namespacing"
 	# ProtectHome/ProtectSystem/PrivateTmp/... cause "Failed to set up mount namespacing: Invalid argument": https://github.com/systemd/systemd/issues/39951
 	# shellcheck disable=SC2068
-	for i in 'systemd-logind' ${aSERVICES[@]}
+	for i in 'systemd-logind' 'dietpi-motd' ${aSERVICES[@]}
 	do
 		G_EXEC mkdir "rootfs/etc/systemd/system/$i.service.d"
 		G_EXEC eval "echo -e '[Service]\nPrivateUsers=0\nProtectSystem=0\nProtectHome=0\nPrivateTmp=0\nPrivateDevices=0\nProtectKernelModules=0\nProtectControlGroups=0\nProtectKernelTunables=0\nProtectKernelLogs=0\nReadWritePaths=\nProtectProc=default\nProcSubset=all\nNoExecPaths=\nExecPaths=\nInaccessiblePaths=' > 'rootfs/etc/systemd/system/$i.service.d/zz-dietpi-no-namespacing.conf'"

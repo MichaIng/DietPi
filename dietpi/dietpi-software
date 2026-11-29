@@ -954,6 +954,15 @@ Names are accepted as well, e.g. "Node-RED". Legacy numeric IDs are still suppor
 		aSOFTWARE_CATX[$software_id]=4
 		aSOFTWARE_DOCS[$software_id]='https://dietpi.com/docs/software/cloud/#file-browser'
 		#------------------
+		software_id='nextexplorer'
+		aSOFTWARE_NAME[$software_id]='NextExplorer'
+		aSOFTWARE_DESC[$software_id]='modern, web-based file explorer'
+		aSOFTWARE_CATX[$software_id]=4
+		aSOFTWARE_DOCS[$software_id]='https://dietpi.com/docs/software/cloud/#nextexplorer'
+		aSOFTWARE_DEPS[$software_id]='ffmpeg nodejs'
+		# - ARMv6/7/RISC-V: https://github.com/cerede2000/NextExplorer/releases
+		(( $G_HW_ARCH == 3 || $G_HW_ARCH == 10 )) || aSOFTWARE_AVAIL_G_HW_ARCH[$software_id,$G_HW_ARCH]=0
+		#------------------
 		software_id='homebox'
 		aSOFTWARE_ID_LEGACY[219]=$software_id
 		aSOFTWARE_NAME[$software_id]='HomeBox'
@@ -3854,7 +3863,7 @@ _EOF_'
 			fi
 
 			# Pre-v9.18: Disable old version but leave installed for now
-			if systemctl -q is-enabled dietpi-dashboard
+			if systemctl -q is-enabled dietpi-dashboard 2> /dev/null
 			then
 				G_EXEC systemctl --no-reload disable dietpi-dashboard
 				G_WHIP_MSG '[ INFO ] Reboot required for new dashboard to load
@@ -7074,9 +7083,9 @@ _EOF_
 			G_EXEC mkdir -p /mnt/dietpi_userdata/node-red
 
 			# User
+			# - Since v10.10, no sudo permissions are granted anymore, aligned with Node-RED and Raspberry Pi OS.
+			#   Existing /etc/sudoers.d/nodered files are kept on reinstalls, and admins can allow specific commands there, e.g. "nodered ALL=NOPASSWD: /usr/sbin/reboot, /usr/sbin/poweroff".
 			Create_User -G dialout,gpio,i2c,spi -d /mnt/dietpi_userdata/node-red nodered
-			# - Allow sudo calls
-			G_EXEC eval 'echo '\''nodered ALL=NOPASSWD: ALL'\'' > /etc/sudoers.d/nodered'
 
 			# Permissions
 			G_EXEC chown -R nodered:nodered /mnt/dietpi_userdata/node-red
@@ -7091,6 +7100,48 @@ _EOF_
 			(( $G_HW_ARCH == 1 )) && G_EXEC eval 'echo '\''omit=optional'\'' > .npmrc'
 			G_EXEC_OUTPUT=1 G_EXEC setpriv --re{u,g}id='nodered' --clear-groups --reset-env -- npm i --cache "$cache" --no-audit 'node-red@latest'
 			G_EXEC rm -R "$cache"
+
+			# Config: On fresh installs only, create the settings file from the upstream template, password protect the editor and admin API, and enable HTTPS with a self-signed certificate
+			if [[ ! -f 'settings.js' ]]
+			then
+				G_DIETPI-NOTIFY 2 'Generating a self-signed HTTPS certificate for Node-RED ...'
+				# - Add localhost for local clients, like the node-red-admin CLI
+				openssl req -reqexts SAN -subj '/CN=DietPi Node-RED' -config <(cat /etc/ssl/openssl.cnf <(echo -ne "[SAN]\nsubjectAltName=DNS:$(</etc/hostname),IP:$(G_GET_NET ip),DNS:localhost,IP:127.0.0.1\nbasicConstraints=CA:TRUE,pathlen:0"))\
+					-x509 -days 7200 -sha256 -extensions SAN -out cert.pem\
+					-newkey ec:<(openssl ecparam -name prime256v1) -noenc -keyout privkey.pem || exit 1
+				G_EXEC chown nodered:nodered cert.pem privkey.pem
+
+				# Use the global software password for the "admin" user
+				local hash=$(setpriv --re{u,g}id='nodered' --clear-groups --reset-env -- node_modules/.bin/node-red-admin hash-pw <<< "$GLOBAL_PW")
+				hash=${hash#Password: }
+				# shellcheck disable=SC2016
+				[[ $hash == '$2'[aby]'$'* ]] || { G_DIETPI-NOTIFY 1 'Failed to generate the Node-RED admin password hash. Aborting ...'; exit 1; }
+
+				G_EXEC install -o nodered -g nodered -m 0600 node_modules/node-red/settings.js settings.js
+				G_EXEC sed --follow-symlinks -i '/^module\.exports[[:blank:]]*=[[:blank:]]*{/r /dev/stdin' settings.js << _EOF_
+    // DietPi: Password protect the editor and admin API. The initial password is the global software password. To change it, generate a new hash via "node-red-admin hash-pw".
+    // See: https://nodered.org/docs/user-guide/runtime/securing-node-red#editor--admin-api-security
+    adminAuth: {
+        type: "credentials",
+        users: [{
+            username: "admin",
+            password: "$hash",
+            permissions: "*"
+        }]
+    },
+
+    // DietPi: Enable HTTPS with a self-signed certificate. Replace the files to use a trusted certificate, or remove this block to use plain HTTP, e.g. behind a reverse proxy.
+    https: {
+        key: require("fs").readFileSync("/mnt/dietpi_userdata/node-red/privkey.pem"),
+        cert: require("fs").readFileSync("/mnt/dietpi_userdata/node-red/cert.pem")
+    },
+_EOF_
+				unset -v hash
+
+				# Point the node-red-admin CLI to HTTPS
+				G_EXEC install -d -o nodered -g nodered .node-red
+				G_EXEC install -o nodered -g nodered -m 0600 /dev/stdin .node-red/.cli-config.json <<< '{"target": "https://127.0.0.1:1880"}'
+			fi
 			G_EXEC cd "$G_WORKING_DIR"
 
 			# Service
@@ -7105,11 +7156,18 @@ User=nodered
 WorkingDirectory=/mnt/dietpi_userdata/node-red
 ExecStart=/mnt/dietpi_userdata/node-red/node_modules/.bin/node-red -u /mnt/dietpi_userdata/node-red
 
+# Hardening
+# - Options which imply NoNewPrivileges=yes are not used, since it breaks sudo rules and binaries with file capabilities, like ping.
+# - Many nodes and flows require access to devices, sysfs and various network protocols.
+ProtectSystem=full
+
 [Install]
 WantedBy=multi-user.target
 _EOF_
-			# CLI alias
-			echo 'alias node-red-admin='\''sudo -u nodered /mnt/dietpi_userdata/node-red/node_modules/.bin/node-red-admin'\' > /etc/bashrc.d/dietpi-node-red.sh
+			# CLI alias: Trust the self-signed certificate, if present
+			local ca=
+			[[ -f '/mnt/dietpi_userdata/node-red/cert.pem' ]] && ca='NODE_EXTRA_CA_CERTS=/mnt/dietpi_userdata/node-red/cert.pem '
+			echo "alias node-red-admin='sudo -u nodered ${ca}/mnt/dietpi_userdata/node-red/node_modules/.bin/node-red-admin'" > /etc/bashrc.d/dietpi-node-red.sh
 		fi
 
 		if To_Install mosquitto mosquitto
@@ -10361,9 +10419,85 @@ _EOF_
 			G_EXEC ln -s /var/log/roonserver /mnt/dietpi_userdata/roonserver/RoonServer/Logs
 			G_EXEC ln -s /var/log/roonserver /mnt/dietpi_userdata/roonserver/RAATServer/Logs
 
-			# User: Grant sudo permissions to create a mount point and mount SMB shares
+			# User
 			Create_User -G dietpi,audio -d /mnt/dietpi_userdata/roonserver roonserver
-			G_EXEC eval 'echo '\''roonserver ALL=NOPASSWD:SETENV: /bin/mkdir -p /mnt/RoonStorage_*, /sbin/mount.cifs'\'' > /etc/sudoers.d/roonserver'
+
+			# CIFS mount helper: Roon mounts SMB shares as root via mount.cifs, which requires root privileges. Instead of allowing the service user to run mount.cifs and mkdir with arbitrary arguments, install a wrapper which validates the input, forces the mount target, owner and safe options, and is the only command the service user may run via sudo. It is configured below via Roon's "smb_mount_command" and "smb_umount_command" settings.
+			cat << '_EOF_' > /usr/local/sbin/dietpi-roonserver-cifs || exit 1
+#!/bin/dash
+# DietPi: privileged CIFS helper for Roon Server. Invoked via sudo as configured in
+# the Roon "smb_mount_command" / "smb_umount_command" settings. Validates all input,
+# forces the mount target, owner and safe options, before calling mount.cifs/umount.
+RUID='__UID__'
+RGID='__GID__'
+umask 022
+fail(){ echo "dietpi-roonserver-cifs: $1" >&2; exit 2; }
+valid_target(){
+	case $1 in /mnt/RoonStorage_*) h=${1#/mnt/RoonStorage_};; *) return 1;; esac
+	[ "${#h}" = 40 ] || return 1
+	case $h in *[!0-9a-f]*) return 1;; esac
+}
+action=$1
+[ "$#" -ge 1 ] && shift
+case $action in
+	mount)
+		[ "$#" = 4 ] || fail 'invalid argument count'
+		src=$1 target=$2 flag=$3 opts=$4
+		[ "$flag" = '-o' ] || fail 'expected -o'
+		case $src in //?*);; *) fail 'invalid source';; esac
+		valid_target "$target" || fail 'invalid mount target'
+		safe=''
+		OIFS=$IFS IFS=','
+		for t in $opts
+		do
+			case $t in
+				guest|ro|rw|nounix|soft|hard|serverino|mapposix) safe="$safe,$t";;
+				iocharset=*|echo_interval=*|actimeo=*|vers=*|sec=*|user=*|username=*|domain=*|workgroup=*)
+					case $t in *[!A-Za-z0-9=._-]*);; *) safe="$safe,$t";; esac;;
+				*) :;;
+			esac
+		done
+		IFS=$OIFS
+		/usr/bin/mkdir -p "$target" || fail 'could not create mount target'
+		/usr/sbin/mount.cifs "$src" "$target" -o "nosuid,nodev,uid=$RUID,gid=$RGID$safe" && exit 0
+		rc=$?
+		/usr/bin/rmdir "$target" 2> /dev/null
+		exit "$rc"
+		;;
+	umount)
+		target=''
+		for a in "$@"
+		do
+			case $a in
+				-l|-f|-r|-lf|-fl);;
+				-*) fail 'unexpected option';;
+				*) [ -z "$target" ] || fail 'too many arguments'; target=$a;;
+			esac
+		done
+		[ -n "$target" ] || fail 'no mount target'
+		valid_target "$target" || fail 'invalid mount target'
+		/usr/bin/umount -l "$target" || exit "$?"
+		/usr/bin/rmdir "$target" 2> /dev/null
+		exit 0
+		;;
+	*) fail 'unknown action';;
+esac
+_EOF_
+			G_EXEC sed --follow-symlinks -i "s/__UID__/$(id -u roonserver)/;s/__GID__/$(id -g roonserver)/" /usr/local/sbin/dietpi-roonserver-cifs
+			G_EXEC chown 0:0 /usr/local/sbin/dietpi-roonserver-cifs
+			G_EXEC chmod 0755 /usr/local/sbin/dietpi-roonserver-cifs
+
+			# Allow the service user to run only the wrapper via sudo, passing the CIFS password through the PASSWD environment variable
+			cat << '_EOF_' > /etc/sudoers.d/roonserver || exit 1
+roonserver ALL=(root) NOPASSWD: /usr/local/sbin/dietpi-roonserver-cifs
+Defaults!/usr/local/sbin/dietpi-roonserver-cifs env_keep += "PASSWD"
+_EOF_
+			G_EXEC chmod 0440 /etc/sudoers.d/roonserver
+
+			# Point Roon at the wrapper. The files are owned by the service user via the recursive chown below.
+			G_EXEC mkdir -p /mnt/dietpi_userdata/roonserver/RoonServer/Settings
+			echo 'sudo -n /usr/local/sbin/dietpi-roonserver-cifs mount' > /mnt/dietpi_userdata/roonserver/RoonServer/Settings/smb_mount_command || exit 1
+			echo 'sudo -n /usr/local/sbin/dietpi-roonserver-cifs umount' > /mnt/dietpi_userdata/roonserver/RoonServer/Settings/smb_umount_command || exit 1
 
 			# Permissions
 			G_EXEC chmod 0755 /opt/roonserver
@@ -10386,7 +10520,12 @@ Environment=ROON_ID_DIR=/mnt/dietpi_userdata/roonserver
 ExecStart=/opt/roonserver/start.sh
 
 # Hardening
-PrivateTmp=true
+# - Options which imply NoNewPrivileges=yes are not used, since the service user needs to gain privileges via sudo to mount SMB shares.
+ProtectSystem=strict
+ProtectHome=1
+PrivateTmp=1
+ProtectControlGroups=1
+ReadWritePaths=-/opt/roonserver -/mnt -/media
 
 [Install]
 WantedBy=multi-user.target
@@ -10899,14 +11038,20 @@ _EOF_
 		if To_Install allogui
 		then
 			# Download
-			Download_Install 'https://github.com/MichaIng/DietPi-AlloGUI/archive/v15.tar.gz'
-			G_EXEC mv DietPi-AlloGUI-15 allo
+			Download_Install 'https://github.com/MichaIng/DietPi-AlloGUI/archive/v15.1.tar.gz'
+			G_EXEC mv DietPi-AlloGUI-15.1 allo
+
+			# User: Member of "audio" group for mixer controls
+			Create_User -G audio allo
 
 			# Permissions
 			G_EXEC chmod -R 'o=,g-w' allo
-			G_EXEC chgrp -R www-data allo
+			G_EXEC chgrp -R allo allo
 			G_EXEC chmod -R 'g=' allo/storage allo/bootstrap/cache
-			G_EXEC find allo/{storage,bootstrap/cache} -type d -exec chown www-data {} +
+			G_EXEC find allo/{storage,bootstrap/cache} -type d -exec chown allo {} +
+			# - Webserver requires access to public directory only
+			G_EXEC chmod 'o=x' allo
+			G_EXEC chmod -R 'o=rX' allo/public
 
 			# Create database when missing, else reapply random database password
 			local db_password=$(tr -dc '[:alnum:]' < /dev/random | head -c32)
@@ -10929,11 +11074,62 @@ _EOF_
 			[[ -d '/opt/allo' ]] && G_EXEC rm -R /opt/allo
 			G_EXEC mv allo /opt
 
-			# Grant sudo permissions
-			G_EXEC eval 'echo '\''www-data ALL=NOPASSWD: ALL'\'' > /etc/sudoers.d/allo'
+			# Grant sudo permissions for root helper script only
+			G_EXEC eval 'echo '\''allo ALL=NOPASSWD: /opt/allo/bin/allo-root'\'' > /etc/sudoers.d/allo'
 
 			# Link to webroot
 			G_EXEC ln -snf /opt/allo/public /var/www/allo
+
+			# PHP-FPM pool: Run as dedicated user with a single on-demand worker
+			cat << '_EOF_' > "/etc/php/$PHP_VERSION/fpm/pool.d/allo.conf" || exit 1
+[allo]
+user = allo
+group = allo
+listen = /run/php/php-allo.sock
+listen.owner = www-data
+listen.group = www-data
+listen.mode = 0600
+pm = ondemand
+pm.max_children = 1
+pm.process_idle_timeout = 60s
+env[PATH] = /usr/local/bin:/usr/bin
+_EOF_
+			# Webserver: Pass Allo GUI PHP scripts to its PHP-FPM pool
+			if (( ${aSOFTWARE_INSTALL_STATE[apache]} > 0 ))
+			then
+				G_DIETPI-NOTIFY 2 'Apache webserver found, enabling Allo GUI specific configuration.'
+				cat << '_EOF_' > /etc/apache2/conf-available/dietpi-allo.conf || exit 1
+<LocationMatch "^/allo/.+\.php(/|$)">
+	SetHandler "proxy:unix:/run/php/php-allo.sock|fcgi://allo"
+</LocationMatch>
+_EOF_
+				G_EXEC a2enconf dietpi-allo
+
+			elif (( ${aSOFTWARE_INSTALL_STATE[lighttpd]} > 0 ))
+			then
+				G_DIETPI-NOTIFY 2 'Lighttpd webserver found, enabling Allo GUI specific configuration.'
+				cat << '_EOF_' > /etc/lighttpd/conf-available/99-dietpi-allo.conf || exit 1
+$HTTP["url"] =~ "^/allo/" {
+	fastcgi.server = ( ".php" => ((
+		"socket" => "/run/php/php-allo.sock",
+		"broken-scriptfilename" => "enable"
+	)))
+}
+_EOF_
+				[[ -f '/etc/lighttpd/conf-enabled/99-dietpi-allo.conf' ]] || G_EXEC lighty-enable-mod dietpi-allo
+
+			elif (( ${aSOFTWARE_INSTALL_STATE[nginx]} > 0 ))
+			then
+				G_DIETPI-NOTIFY 2 'Nginx webserver found, enabling Allo GUI specific configuration.'
+				cat << '_EOF_' > /etc/nginx/sites-dietpi/dietpi-allo.conf || exit 1
+location ^~ /allo/ {
+	location ~ \.php(?:$|/) {
+		include snippets/fastcgi-php.conf;
+		fastcgi_pass unix:/run/php/php-allo.sock;
+	}
+}
+_EOF_
+			fi
 
 			# Redirect to web interface by default
 			G_EXEC rm -f /var/www/index\.*
@@ -11862,6 +12058,143 @@ WantedBy=multi-user.target
 _EOF_
 		fi
 
+		if To_Install nextexplorer nextexplorer
+		then
+			# APT deps
+			aDEPS=('ripgrep' 'poppler-utils' 'libimage-exiftool-perl' 'rsync')
+			(( $G_DISTRO > 7 )) && aDEPS+=('7zip' '7zip-rar') || aDEPS+=('p7zip-full' 'p7zip-rar')
+
+			# Download
+			case $G_HW_ARCH in
+				3) local arch='arm64';;
+				*) local arch='x64';;
+			esac
+			local fallback_url="https://github.com/cerede2000/NextExplorer/releases/download/v4.4.0/nextexplorer-4.4.0-linux-$arch-minimal.tar.gz"
+			Download_Install "$(curl -sSfL 'https://api.github.com/repos/cerede2000/NextExplorer/releases/latest' | grep -Po "\"browser_download_url\": *\"\K[^\"]*\/nextexplorer-[0-9][^\"\/]*-linux-$arch-minimal\.tar\.gz(?=\")")"
+
+			# User: needed before the rebuild, which is done as service user
+			Create_User -G dietpi,render -d /mnt/dietpi_userdata/nextexplorer nextexplorer
+
+			# Rebuild better-sqlite3 while still in tmpfs, if the release was built for another Node.js major version
+			# - It is the only module bound to the Node.js ABI: sharp uses Node-API, node-pty ships prebuilds for all ABIs.
+			# - better-sqlite3 obtains a prebuilt binary for the installed Node.js version, else compiles it.
+			G_EXEC cd nextexplorer-*
+			local node_major=$(node -v) majors
+			node_major=${node_major#v} node_major=${node_major%%.*}
+			read -rd '' majors < NODE_MAJORS
+			if [[ " ${majors//$'\n'/ } " != *" $node_major "* ]]
+			then
+				# Use a temporary home dir inside the source tree for the npm cache, as the actual one does not exist yet on fresh installs. It is removed along with the source tree.
+				local home=$(mktemp -d -p "$PWD")
+				G_EXEC chown -R nextexplorer:nextexplorer .
+				G_EXEC_OUTPUT=1 G_EXEC setpriv --re{u,g}id='nextexplorer' --clear-groups --reset-env -- env HOME="$home" npm rebuild --prefix "$PWD/app" --no-audit --dangerously-allow-all-scripts better-sqlite3
+			fi
+			# - Files are owned by the build user of the archive
+			G_EXEC chown -R 0:0 app
+			G_EXEC cd "$G_WORKING_DIR"
+
+			# Install
+			[[ -d '/opt/nextexplorer' ]] && G_EXEC rm -R /opt/nextexplorer
+			G_EXEC mv nextexplorer-*/app /opt/nextexplorer
+			G_EXEC rm -R nextexplorer-*
+
+			# Data dir
+			G_EXEC mkdir -p /mnt/dietpi_userdata/nextexplorer
+			G_EXEC chown -R nextexplorer:nextexplorer /mnt/dietpi_userdata/nextexplorer
+
+			# Environment file: create on fresh installs only, and assure strict permissions, as it may contain secrets. It is read by systemd as root, hence the service user does not need access.
+			if [[ ! -f '/mnt/dietpi_userdata/nextexplorer/nextexplorer.env' ]]
+			then
+				G_EXEC install -m 0600 /dev/stdin /mnt/dietpi_userdata/nextexplorer/nextexplorer.env << '_EOF_'
+# NextExplorer environment variables and secrets
+# https://cerede2000.github.io/NextExplorer/configuration/environment.html
+
+# Web interface port
+PORT=5173
+
+# Each directory inside VOLUME_ROOT is shown as a volume.
+# - Hide or protect individual directories via access rules in the admin settings of the web interface.
+# - An access rule hides NextExplorer's own data at "dietpi_userdata/nextexplorer". Its path is relative to VOLUME_ROOT, so adjust it when changing VOLUME_ROOT, if needed.
+# - A path outside of /mnt requires write access to be granted: "systemctl edit nextexplorer" => "[Service]" + "ReadWritePaths=/path"
+VOLUME_ROOT=/mnt
+
+# Web terminal: a shell on this machine as user "nextexplorer", with write access to all volumes
+#TERMINAL_ENABLED=true
+
+# Secrets
+#OIDC_CLIENT_SECRET=your-oidc-secret
+#ONLYOFFICE_SECRET=your-onlyoffice-secret
+#COLLABORA_SECRET=your-collabora-secret
+_EOF_
+			else
+				G_EXEC chmod 0600 /mnt/dietpi_userdata/nextexplorer/nextexplorer.env
+				G_EXEC chown 0:0 /mnt/dietpi_userdata/nextexplorer/nextexplorer.env
+			fi
+
+			# Database: on fresh installs, create it with the admin account "dietpi" and the global software password, and an access rule to hide NextExplorer's own data, which is otherwise served as part of the "dietpi_userdata" volume, including the database.
+			# - The password needs to be at least 6 characters long: concatenate the global software password until this is reached, e.g. "test" => "testtest".
+			# - The password is passed via STDIN, to not have it in the command-line or environment.
+			if [[ ! -f '/mnt/dietpi_userdata/nextexplorer/config/app.db' ]]
+			then
+				local password=$GLOBAL_PW
+				until (( ${#password} >= 6 )); do password+=$GLOBAL_PW; done
+				G_EXEC_DESC='Creating NextExplorer database with admin account and access rule' G_EXEC setpriv --re{u,g}id='nextexplorer' --clear-groups --reset-env -- env CONFIG_DIR=/mnt/dietpi_userdata/nextexplorer/config CACHE_DIR=/mnt/dietpi_userdata/nextexplorer/cache VOLUME_ROOT=/mnt AUTH_ADMIN_EMAIL='dietpi@dietpi.local' node -e '
+process.env.AUTH_ADMIN_PASSWORD = require("fs").readFileSync(0, "utf8").replace(/\n$/, "");
+(async () => {
+	await require("/opt/nextexplorer/src/utils/bootstrap").bootstrap();
+	await require("/opt/nextexplorer/src/services/settingsService").setSettings({ access: { rules: [{ path: "dietpi_userdata/nextexplorer", permissions: "hidden", recursive: true, appliesToAdmins: true }] } });
+	process.exit(0);
+})().catch(error => { console.error(error); process.exit(1); });' <<< "$password"
+			fi
+
+			# Service
+			cat << '_EOF_' > /etc/systemd/system/nextexplorer.service || exit 1
+[Unit]
+Description=NextExplorer (DietPi)
+Wants=network-online.target
+After=network-online.target remote-fs.target
+
+[Service]
+SyslogIdentifier=NextExplorer
+User=nextexplorer
+WorkingDirectory=/mnt/dietpi_userdata/nextexplorer
+Environment=NODE_ENV=production
+Environment=UV_THREADPOOL_SIZE=16
+Environment=TERMINAL_ENABLED=false
+Environment=CONFIG_DIR=/mnt/dietpi_userdata/nextexplorer/config
+Environment=CACHE_DIR=/mnt/dietpi_userdata/nextexplorer/cache
+# Workaround for failing systemd.automount: https://dietpi.com/forum/t/17463/22
+EnvironmentFile=-/mnt/dietpi_userdata/nextexplorer/nextexplorer.env
+ExecStartPre=/bin/test -e /mnt/dietpi_userdata/nextexplorer/nextexplorer.env
+ExecStart=/usr/local/bin/node /opt/nextexplorer/src/server.js
+
+# A file server holds a descriptor per upload, per watcher and per open file.
+LimitNOFILE=65535
+
+# Hardening
+ProtectSystem=strict
+ProtectHome=1
+PrivateTmp=1
+ProtectKernelTunables=1
+ProtectKernelModules=1
+ProtectControlGroups=1
+ProtectKernelLogs=1
+ProtectClock=1
+ProtectHostname=1
+RestrictSUIDSGID=1
+RestrictRealtime=1
+RestrictNamespaces=1
+LockPersonality=1
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+NoNewPrivileges=1
+ReadWritePaths=-/mnt
+
+[Install]
+WantedBy=multi-user.target
+_EOF_
+		fi
+
 		if To_Install homebox homebox
 		then
 			case $G_HW_ARCH in
@@ -11888,24 +12221,26 @@ _EOF_
 			# Permissions
 			G_EXEC chown -R 'homebox:homebox' /mnt/dietpi_userdata/homebox /opt/homebox
 
-			# Config: Generate persistent config on first install only
+			# Config: Generate persistent config on first install only, and assure strict permissions, as it contains secrets. It is read by systemd as root, hence the service user does not need access.
 			if [[ ! -f '/mnt/dietpi_userdata/homebox/homebox.env' ]]
 			then
-				G_EXEC install -o homebox -m 0600 /dev/null /mnt/dietpi_userdata/homebox/homebox.env
-				{
-					echo '# HomeBox configuration'
-					echo '# For all available options see: https://homebox.software/en/quick-start/configure/'
-				} > /mnt/dietpi_userdata/homebox/homebox.env
-				GCI_PASSWORD=1 G_CONFIG_INJECT 'HBOX_AUTH_API_KEY_PEPPER=' "HBOX_AUTH_API_KEY_PEPPER=$(openssl rand -base64 48)" /mnt/dietpi_userdata/homebox/homebox.env
-				G_CONFIG_INJECT 'HBOX_MODE=' 'HBOX_MODE=production' /mnt/dietpi_userdata/homebox/homebox.env
-				G_CONFIG_INJECT 'HBOX_WEB_HOST=' 'HBOX_WEB_HOST=0.0.0.0' /mnt/dietpi_userdata/homebox/homebox.env
-				G_CONFIG_INJECT 'HBOX_WEB_PORT=' 'HBOX_WEB_PORT=7745' /mnt/dietpi_userdata/homebox/homebox.env
-				G_CONFIG_INJECT 'HBOX_LOG_LEVEL=' 'HBOX_LOG_LEVEL=info' /mnt/dietpi_userdata/homebox/homebox.env
-				G_CONFIG_INJECT 'HBOX_LOG_FORMAT=' 'HBOX_LOG_FORMAT=text' /mnt/dietpi_userdata/homebox/homebox.env
-				G_CONFIG_INJECT 'HBOX_OPTIONS_ALLOW_ANALYTICS=' 'HBOX_OPTIONS_ALLOW_ANALYTICS=false' /mnt/dietpi_userdata/homebox/homebox.env
-				G_CONFIG_INJECT 'HBOX_DATABASE_SQLITE_PATH=' 'HBOX_DATABASE_SQLITE_PATH=/mnt/dietpi_userdata/homebox/homebox.db?_pragma=busy_timeout=2000&_pragma=journal_mode=WAL&_fk=1&_time_format=sqlite' /mnt/dietpi_userdata/homebox/homebox.env
-				G_CONFIG_INJECT 'HBOX_STORAGE_CONN_STRING=' 'HBOX_STORAGE_CONN_STRING=file:///mnt/dietpi_userdata/homebox?no_tmp_dir=true' /mnt/dietpi_userdata/homebox/homebox.env
-				G_CONFIG_INJECT 'HBOX_STORAGE_PREFIX_PATH=' 'HBOX_STORAGE_PREFIX_PATH=data' /mnt/dietpi_userdata/homebox/homebox.env
+				G_EXEC install -m 0600 /dev/stdin /mnt/dietpi_userdata/homebox/homebox.env << _EOF_
+# HomeBox configuration
+# For all available options see: https://homebox.software/en/quick-start/configure/
+HBOX_AUTH_API_KEY_PEPPER=$(openssl rand -base64 48)
+HBOX_MODE=production
+HBOX_WEB_HOST=0.0.0.0
+HBOX_WEB_PORT=7745
+HBOX_LOG_LEVEL=info
+HBOX_LOG_FORMAT=text
+HBOX_OPTIONS_ALLOW_ANALYTICS=false
+HBOX_DATABASE_SQLITE_PATH=/mnt/dietpi_userdata/homebox/homebox.db?_pragma=busy_timeout=2000&_pragma=journal_mode=WAL&_fk=1&_time_format=sqlite
+HBOX_STORAGE_CONN_STRING=file:///mnt/dietpi_userdata/homebox?no_tmp_dir=true
+HBOX_STORAGE_PREFIX_PATH=data
+_EOF_
+			else
+				G_EXEC chmod 0600 /mnt/dietpi_userdata/homebox/homebox.env
+				G_EXEC chown 0:0 /mnt/dietpi_userdata/homebox/homebox.env
 			fi
 
 			# Service
@@ -12337,8 +12672,10 @@ _EOF_
 			G_EXEC mkdir -p /mnt/dietpi_userdata/whodb
 			G_EXEC chown -R whodb:whodb /mnt/dietpi_userdata/whodb
 
-			# Env file
-			[[ -f '/mnt/dietpi_userdata/whodb/whodb.env' ]] || cat << '_EOF_' > /mnt/dietpi_userdata/whodb/whodb.env
+			# Env file: create on fresh installs only, and assure strict permissions, as it may contain secrets. It is read by systemd as root, hence the service user does not need access.
+			if [[ ! -f '/mnt/dietpi_userdata/whodb/whodb.env' ]]
+			then
+				G_EXEC install -m 0600 /dev/stdin /mnt/dietpi_userdata/whodb/whodb.env << '_EOF_'
 # WhoDB web interface port
 PORT=8091
 
@@ -12373,6 +12710,11 @@ WHODB_LOG_LEVEL=warning
 #WHODB_OLLAMA_HOST=localhost
 #WHODB_OLLAMA_PORT=11434
 _EOF_
+			else
+				G_EXEC chmod 0600 /mnt/dietpi_userdata/whodb/whodb.env
+				G_EXEC chown 0:0 /mnt/dietpi_userdata/whodb/whodb.env
+			fi
+
 			# Service
 			cat << '_EOF_' > /etc/systemd/system/whodb.service
 [Unit]
@@ -12526,13 +12868,12 @@ _EOF_
 				G_EXEC setpriv --re{u,g}id='postgres' --clear-groups --reset-env -- createdb --owner=immich immich
 			fi
 
-			# Env file
+			# Env file: create on fresh installs only, and assure strict permissions, as it contains secrets. It is read by systemd as root, hence the service user does not need access.
 			if [[ ! -f '/mnt/dietpi_userdata/immich/immich.env' ]]
 			then
 				local redis_sock=$(grep -m1 '^[[:blank:]]*unixsocket[[:blank:]]' /etc/redis/redis.conf | mawk '{print $2}')
 
-				G_EXEC install -g immich -m 0640 /dev/null /mnt/dietpi_userdata/immich/immich.env
-				cat << _EOF_ > /mnt/dietpi_userdata/immich/immich.env || exit 1
+				G_EXEC install -m 0600 /dev/stdin /mnt/dietpi_userdata/immich/immich.env << _EOF_
 # Immich web UI port and bind host
 IMMICH_PORT=2283
 IMMICH_HOST=0.0.0.0
@@ -12554,8 +12895,8 @@ DB_PASSWORD='$immich_pass'
 REDIS_SOCKET='$redis_sock'
 _EOF_
 			else
-				G_EXEC chmod 0640 /mnt/dietpi_userdata/immich/immich.env
-				G_EXEC chown root /mnt/dietpi_userdata/immich/immich.env
+				G_EXEC chmod 0600 /mnt/dietpi_userdata/immich/immich.env
+				G_EXEC chown 0:0 /mnt/dietpi_userdata/immich/immich.env
 				# Always update DB password in case of reinstall
 				GCI_PASSWORD=1 G_CONFIG_INJECT 'DB_PASSWORD=' "DB_PASSWORD='$immich_pass'" /mnt/dietpi_userdata/immich/immich.env
 			fi
@@ -13385,8 +13726,8 @@ SP_ADMIN_PASSWORD='$password'
 _EOF_
 				unset -v password
 			else
-				G_EXEC chown root:root /mnt/dietpi_userdata/solidping/solidping.env
 				G_EXEC chmod 0600 /mnt/dietpi_userdata/solidping/solidping.env
+				G_EXEC chown 0:0 /mnt/dietpi_userdata/solidping/solidping.env
 			fi
 
 			# Service
@@ -14264,6 +14605,7 @@ _EOF_
 		then
 			Remove_Service roonserver 1 1
 			[[ -f '/etc/sudoers.d/roonserver' ]] && G_EXEC rm /etc/sudoers.d/roonserver
+			[[ -f '/usr/local/sbin/dietpi-roonserver-cifs' ]] && G_EXEC rm /usr/local/sbin/dietpi-roonserver-cifs
 			[[ -d '/opt/roonserver' ]] && G_EXEC rm -R /opt/roonserver
 			[[ -d '/var/log/roonserver' ]] && G_EXEC rm -R /var/log/roonserver
 			[[ -d '/mnt/dietpi_userdata/roonserver' ]] && G_EXEC rm -R /mnt/dietpi_userdata/roonserver
@@ -15135,6 +15477,17 @@ _EOF_
 			G_EXEC rm -Rf /var/www/allo
 			[[ -d '/opt/allo' ]] && G_EXEC rm -R /opt/allo
 			[[ -f '/etc/sudoers.d/allo' ]] && G_EXEC rm /etc/sudoers.d/allo
+			# PHP-FPM pool
+			G_EXEC rm -f /etc/php/*/fpm/pool.d/allo.conf
+			# Webserver configs
+			command -v a2disconf > /dev/null && a2disconf dietpi-allo
+			[[ -f '/etc/apache2/conf-available/dietpi-allo.conf' ]] && G_EXEC rm /etc/apache2/conf-available/dietpi-allo.conf
+			command -v lighty-disable-mod > /dev/null && lighty-disable-mod dietpi-allo
+			[[ -f '/etc/lighttpd/conf-available/99-dietpi-allo.conf' ]] && G_EXEC rm /etc/lighttpd/conf-available/99-dietpi-allo.conf
+			[[ -f '/etc/nginx/sites-dietpi/dietpi-allo.conf' ]] && G_EXEC rm /etc/nginx/sites-dietpi/dietpi-allo.conf
+			# User
+			getent passwd allo > /dev/null && G_EXEC userdel allo
+			getent group allo > /dev/null && G_EXEC groupdel allo
 			# Database
 			Remove_Database allo
 			# Mark full version as uninstalled
@@ -15428,7 +15781,7 @@ _EOF_
 	systemctl --no-reload disable dietpi-ramlog
 	systemctl stop dietpi-ramlog
 	rm -R /var/lib/dietpi/logs/dietpi-ramlog_store
-	if systemctl -q is-enabled rsyslog
+	if systemctl -q is-enabled rsyslog 2> /dev/null
 	then
 		sed --follow-symlinks -i '/^[[:blank:]]*INDEX_LOGGING=/c\INDEX_LOGGING=-3' /boot/dietpi/.installed
 	else
@@ -15571,6 +15924,45 @@ _EOF_
 			Remove_Service filebrowser 1
 			[[ -d '/opt/filebrowser' ]] && G_EXEC rm -R /opt/filebrowser
 			[[ -d '/mnt/dietpi_userdata/filebrowser' ]] && G_EXEC rm -R /mnt/dietpi_userdata/filebrowser
+		fi
+
+		if To_Uninstall nextexplorer
+		then
+			Remove_Service nextexplorer 1 1
+			G_EXEC rm -Rf /opt/nextexplorer
+
+			# Trash and file versions are stored in ".nextexplorer" dirs in each volume and personal folder: obtain their root dirs from the env file before it is possibly removed
+			local line volume_root='/mnt' user_root root zone zones=()
+			if [[ -f '/mnt/dietpi_userdata/nextexplorer/nextexplorer.env' ]]
+			then
+				while read -r line
+				do
+					[[ $line =~ ^VOLUME_ROOT=[\"\']?([^\"\']+) ]] && volume_root=${BASH_REMATCH[1]}
+					[[ $line =~ ^USER_ROOT=[\"\']?([^\"\']+) ]] && user_root=${BASH_REMATCH[1]}
+				done < /mnt/dietpi_userdata/nextexplorer/nextexplorer.env
+			fi
+			for root in "${volume_root%/}" "${user_root:-${volume_root%/}/_users}"
+			do
+				for zone in "${root%/}"/*/.nextexplorer
+				do
+					[[ -f $zone/zone.json ]] && zones+=("$zone" '' 'off')
+				done
+			done
+			if (( ${#zones[@]} ))
+			then
+				G_WHIP_CHECKLIST_ARRAY=("${zones[@]}")
+				if G_WHIP_BUTTON_CANCEL_TEXT='Keep all' G_WHIP_CHECKLIST "${aSOFTWARE_NAME[$software_id]} stores the trash and earlier versions of files in hidden \".nextexplorer\" directories inside each volume.
+\nPlease select the ones you want to remove. Unselected ones are kept, including all files in their trash." && [[ $G_WHIP_RETURNED_VALUE ]]
+				then
+					mapfile -t zones <<< "$G_WHIP_RETURNED_VALUE"
+					for zone in "${zones[@]}"
+					do
+						G_EXEC rm -R "$zone"
+					done
+				fi
+			fi
+
+			G_EXEC rm -Rf /mnt/dietpi_userdata/nextexplorer
 		fi
 
 		if To_Uninstall homebox
@@ -15799,7 +16191,7 @@ _EOF_
 		fi
 
 		# Sync DietPi-RAMlog to disk: https://github.com/MichaIng/DietPi/issues/4884
-		systemctl -q is-enabled dietpi-ramlog && /boot/dietpi/func/dietpi-ramlog 1
+		systemctl -q is-enabled dietpi-ramlog 2> /dev/null && /boot/dietpi/func/dietpi-ramlog 1
 
 		# Apply GPU Memory Splits
 		Install_Apply_GPU_Settings
@@ -16002,7 +16394,7 @@ _EOF_
 						G_EXEC sed --follow-symlinks -i "s/console=serial0/console=$tty/" /boot/firmware/cmdline.txt
 					fi
 				fi
-				if systemctl -q is-enabled serial-getty@serial0
+				if systemctl -q is-enabled serial-getty@serial0 2> /dev/null
 				then
 					G_EXEC systemctl --no-reload disable serial-getty@serial0
 					G_EXEC systemctl --no-reload unmask "serial-getty@$tty"
