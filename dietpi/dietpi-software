@@ -7060,9 +7060,9 @@ _EOF_
 			G_EXEC mkdir -p /mnt/dietpi_userdata/node-red
 
 			# User
+			# - Since v10.10, no sudo permissions are granted anymore, aligned with Node-RED and Raspberry Pi OS.
+			#   Existing /etc/sudoers.d/nodered files are kept on reinstalls, and admins can allow specific commands there, e.g. "nodered ALL=NOPASSWD: /usr/sbin/reboot, /usr/sbin/poweroff".
 			Create_User -G dialout,gpio,i2c,spi -d /mnt/dietpi_userdata/node-red nodered
-			# - Allow sudo calls
-			G_EXEC eval 'echo '\''nodered ALL=NOPASSWD: ALL'\'' > /etc/sudoers.d/nodered'
 
 			# Permissions
 			G_EXEC chown -R nodered:nodered /mnt/dietpi_userdata/node-red
@@ -7077,6 +7077,48 @@ _EOF_
 			(( $G_HW_ARCH == 1 )) && G_EXEC eval 'echo '\''omit=optional'\'' > .npmrc'
 			G_EXEC_OUTPUT=1 G_EXEC setpriv --re{u,g}id='nodered' --clear-groups --reset-env -- npm i --cache "$cache" --no-audit 'node-red@latest'
 			G_EXEC rm -R "$cache"
+
+			# Config: On fresh installs only, create the settings file from the upstream template, password protect the editor and admin API, and enable HTTPS with a self-signed certificate
+			if [[ ! -f 'settings.js' ]]
+			then
+				G_DIETPI-NOTIFY 2 'Generating a self-signed HTTPS certificate for Node-RED ...'
+				# - Add localhost for local clients, like the node-red-admin CLI
+				openssl req -reqexts SAN -subj '/CN=DietPi Node-RED' -config <(cat /etc/ssl/openssl.cnf <(echo -ne "[SAN]\nsubjectAltName=DNS:$(</etc/hostname),IP:$(G_GET_NET ip),DNS:localhost,IP:127.0.0.1\nbasicConstraints=CA:TRUE,pathlen:0"))\
+					-x509 -days 7200 -sha256 -extensions SAN -out cert.pem\
+					-newkey ec:<(openssl ecparam -name prime256v1) -noenc -keyout privkey.pem || exit 1
+				G_EXEC chown nodered:nodered cert.pem privkey.pem
+
+				# Use the global software password for the "admin" user
+				local hash=$(setpriv --re{u,g}id='nodered' --clear-groups --reset-env -- node_modules/.bin/node-red-admin hash-pw <<< "$GLOBAL_PW")
+				hash=${hash#Password: }
+				# shellcheck disable=SC2016
+				[[ $hash == '$2'[aby]'$'* ]] || { G_DIETPI-NOTIFY 1 'Failed to generate the Node-RED admin password hash. Aborting ...'; exit 1; }
+
+				G_EXEC install -o nodered -g nodered -m 0600 node_modules/node-red/settings.js settings.js
+				G_EXEC sed --follow-symlinks -i '/^module\.exports[[:blank:]]*=[[:blank:]]*{/r /dev/stdin' settings.js << _EOF_
+    // DietPi: Password protect the editor and admin API. The initial password is the global software password. To change it, generate a new hash via "node-red-admin hash-pw".
+    // See: https://nodered.org/docs/user-guide/runtime/securing-node-red#editor--admin-api-security
+    adminAuth: {
+        type: "credentials",
+        users: [{
+            username: "admin",
+            password: "$hash",
+            permissions: "*"
+        }]
+    },
+
+    // DietPi: Enable HTTPS with a self-signed certificate. Replace the files to use a trusted certificate, or remove this block to use plain HTTP, e.g. behind a reverse proxy.
+    https: {
+        key: require("fs").readFileSync("/mnt/dietpi_userdata/node-red/privkey.pem"),
+        cert: require("fs").readFileSync("/mnt/dietpi_userdata/node-red/cert.pem")
+    },
+_EOF_
+				unset -v hash
+
+				# Point the node-red-admin CLI to HTTPS
+				G_EXEC install -d -o nodered -g nodered .node-red
+				G_EXEC install -o nodered -g nodered -m 0600 /dev/stdin .node-red/.cli-config.json <<< '{"target": "https://127.0.0.1:1880"}'
+			fi
 			G_EXEC cd "$G_WORKING_DIR"
 
 			# Service
@@ -7091,11 +7133,18 @@ User=nodered
 WorkingDirectory=/mnt/dietpi_userdata/node-red
 ExecStart=/mnt/dietpi_userdata/node-red/node_modules/.bin/node-red -u /mnt/dietpi_userdata/node-red
 
+# Hardening
+# - Options which imply NoNewPrivileges=yes are not used, since it breaks sudo rules and binaries with file capabilities, like ping.
+# - Many nodes and flows require access to devices, sysfs and various network protocols.
+ProtectSystem=full
+
 [Install]
 WantedBy=multi-user.target
 _EOF_
-			# CLI alias
-			echo 'alias node-red-admin='\''sudo -u nodered /mnt/dietpi_userdata/node-red/node_modules/.bin/node-red-admin'\' > /etc/bashrc.d/dietpi-node-red.sh
+			# CLI alias: Trust the self-signed certificate, if present
+			local ca=
+			[[ -f '/mnt/dietpi_userdata/node-red/cert.pem' ]] && ca='NODE_EXTRA_CA_CERTS=/mnt/dietpi_userdata/node-red/cert.pem '
+			echo "alias node-red-admin='sudo -u nodered ${ca}/mnt/dietpi_userdata/node-red/node_modules/.bin/node-red-admin'" > /etc/bashrc.d/dietpi-node-red.sh
 		fi
 
 		if To_Install mosquitto mosquitto
@@ -10347,9 +10396,85 @@ _EOF_
 			G_EXEC ln -s /var/log/roonserver /mnt/dietpi_userdata/roonserver/RoonServer/Logs
 			G_EXEC ln -s /var/log/roonserver /mnt/dietpi_userdata/roonserver/RAATServer/Logs
 
-			# User: Grant sudo permissions to create a mount point and mount SMB shares
+			# User
 			Create_User -G dietpi,audio -d /mnt/dietpi_userdata/roonserver roonserver
-			G_EXEC eval 'echo '\''roonserver ALL=NOPASSWD:SETENV: /bin/mkdir -p /mnt/RoonStorage_*, /sbin/mount.cifs'\'' > /etc/sudoers.d/roonserver'
+
+			# CIFS mount helper: Roon mounts SMB shares as root via mount.cifs, which requires root privileges. Instead of allowing the service user to run mount.cifs and mkdir with arbitrary arguments, install a wrapper which validates the input, forces the mount target, owner and safe options, and is the only command the service user may run via sudo. It is configured below via Roon's "smb_mount_command" and "smb_umount_command" settings.
+			cat << '_EOF_' > /usr/local/sbin/dietpi-roonserver-cifs || exit 1
+#!/bin/dash
+# DietPi: privileged CIFS helper for Roon Server. Invoked via sudo as configured in
+# the Roon "smb_mount_command" / "smb_umount_command" settings. Validates all input,
+# forces the mount target, owner and safe options, before calling mount.cifs/umount.
+RUID='__UID__'
+RGID='__GID__'
+umask 022
+fail(){ echo "dietpi-roonserver-cifs: $1" >&2; exit 2; }
+valid_target(){
+	case $1 in /mnt/RoonStorage_*) h=${1#/mnt/RoonStorage_};; *) return 1;; esac
+	[ "${#h}" = 40 ] || return 1
+	case $h in *[!0-9a-f]*) return 1;; esac
+}
+action=$1
+[ "$#" -ge 1 ] && shift
+case $action in
+	mount)
+		[ "$#" = 4 ] || fail 'invalid argument count'
+		src=$1 target=$2 flag=$3 opts=$4
+		[ "$flag" = '-o' ] || fail 'expected -o'
+		case $src in //?*);; *) fail 'invalid source';; esac
+		valid_target "$target" || fail 'invalid mount target'
+		safe=''
+		OIFS=$IFS IFS=','
+		for t in $opts
+		do
+			case $t in
+				guest|ro|rw|nounix|soft|hard|serverino|mapposix) safe="$safe,$t";;
+				iocharset=*|echo_interval=*|actimeo=*|vers=*|sec=*|user=*|username=*|domain=*|workgroup=*)
+					case $t in *[!A-Za-z0-9=._-]*);; *) safe="$safe,$t";; esac;;
+				*) :;;
+			esac
+		done
+		IFS=$OIFS
+		/usr/bin/mkdir -p "$target" || fail 'could not create mount target'
+		/usr/sbin/mount.cifs "$src" "$target" -o "nosuid,nodev,uid=$RUID,gid=$RGID$safe" && exit 0
+		rc=$?
+		/usr/bin/rmdir "$target" 2> /dev/null
+		exit "$rc"
+		;;
+	umount)
+		target=''
+		for a in "$@"
+		do
+			case $a in
+				-l|-f|-r|-lf|-fl);;
+				-*) fail 'unexpected option';;
+				*) [ -z "$target" ] || fail 'too many arguments'; target=$a;;
+			esac
+		done
+		[ -n "$target" ] || fail 'no mount target'
+		valid_target "$target" || fail 'invalid mount target'
+		/usr/bin/umount -l "$target" || exit "$?"
+		/usr/bin/rmdir "$target" 2> /dev/null
+		exit 0
+		;;
+	*) fail 'unknown action';;
+esac
+_EOF_
+			G_EXEC sed --follow-symlinks -i "s/__UID__/$(id -u roonserver)/;s/__GID__/$(id -g roonserver)/" /usr/local/sbin/dietpi-roonserver-cifs
+			G_EXEC chown 0:0 /usr/local/sbin/dietpi-roonserver-cifs
+			G_EXEC chmod 0755 /usr/local/sbin/dietpi-roonserver-cifs
+
+			# Allow the service user to run only the wrapper via sudo, passing the CIFS password through the PASSWD environment variable
+			cat << '_EOF_' > /etc/sudoers.d/roonserver || exit 1
+roonserver ALL=(root) NOPASSWD: /usr/local/sbin/dietpi-roonserver-cifs
+Defaults!/usr/local/sbin/dietpi-roonserver-cifs env_keep += "PASSWD"
+_EOF_
+			G_EXEC chmod 0440 /etc/sudoers.d/roonserver
+
+			# Point Roon at the wrapper. The files are owned by the service user via the recursive chown below.
+			G_EXEC mkdir -p /mnt/dietpi_userdata/roonserver/RoonServer/Settings
+			echo 'sudo -n /usr/local/sbin/dietpi-roonserver-cifs mount' > /mnt/dietpi_userdata/roonserver/RoonServer/Settings/smb_mount_command || exit 1
+			echo 'sudo -n /usr/local/sbin/dietpi-roonserver-cifs umount' > /mnt/dietpi_userdata/roonserver/RoonServer/Settings/smb_umount_command || exit 1
 
 			# Permissions
 			G_EXEC chmod 0755 /opt/roonserver
@@ -10372,7 +10497,12 @@ Environment=ROON_ID_DIR=/mnt/dietpi_userdata/roonserver
 ExecStart=/opt/roonserver/start.sh
 
 # Hardening
-PrivateTmp=true
+# - Options which imply NoNewPrivileges=yes are not used, since the service user needs to gain privileges via sudo to mount SMB shares.
+ProtectSystem=strict
+ProtectHome=1
+PrivateTmp=1
+ProtectControlGroups=1
+ReadWritePaths=-/opt/roonserver -/mnt -/media
 
 [Install]
 WantedBy=multi-user.target
@@ -10885,14 +11015,20 @@ _EOF_
 		if To_Install allogui
 		then
 			# Download
-			Download_Install 'https://github.com/MichaIng/DietPi-AlloGUI/archive/v15.tar.gz'
-			G_EXEC mv DietPi-AlloGUI-15 allo
+			Download_Install 'https://github.com/MichaIng/DietPi-AlloGUI/archive/v15.1.tar.gz'
+			G_EXEC mv DietPi-AlloGUI-15.1 allo
+
+			# User: Member of "audio" group for mixer controls
+			Create_User -G audio allo
 
 			# Permissions
 			G_EXEC chmod -R 'o=,g-w' allo
-			G_EXEC chgrp -R www-data allo
+			G_EXEC chgrp -R allo allo
 			G_EXEC chmod -R 'g=' allo/storage allo/bootstrap/cache
-			G_EXEC find allo/{storage,bootstrap/cache} -type d -exec chown www-data {} +
+			G_EXEC find allo/{storage,bootstrap/cache} -type d -exec chown allo {} +
+			# - Webserver requires access to public directory only
+			G_EXEC chmod 'o=x' allo
+			G_EXEC chmod -R 'o=rX' allo/public
 
 			# Create database when missing, else reapply random database password
 			local db_password=$(tr -dc '[:alnum:]' < /dev/random | head -c32)
@@ -10915,11 +11051,62 @@ _EOF_
 			[[ -d '/opt/allo' ]] && G_EXEC rm -R /opt/allo
 			G_EXEC mv allo /opt
 
-			# Grant sudo permissions
-			G_EXEC eval 'echo '\''www-data ALL=NOPASSWD: ALL'\'' > /etc/sudoers.d/allo'
+			# Grant sudo permissions for root helper script only
+			G_EXEC eval 'echo '\''allo ALL=NOPASSWD: /opt/allo/bin/allo-root'\'' > /etc/sudoers.d/allo'
 
 			# Link to webroot
 			G_EXEC ln -snf /opt/allo/public /var/www/allo
+
+			# PHP-FPM pool: Run as dedicated user with a single on-demand worker
+			cat << '_EOF_' > "/etc/php/$PHP_VERSION/fpm/pool.d/allo.conf" || exit 1
+[allo]
+user = allo
+group = allo
+listen = /run/php/php-allo.sock
+listen.owner = www-data
+listen.group = www-data
+listen.mode = 0600
+pm = ondemand
+pm.max_children = 1
+pm.process_idle_timeout = 60s
+env[PATH] = /usr/local/bin:/usr/bin
+_EOF_
+			# Webserver: Pass Allo GUI PHP scripts to its PHP-FPM pool
+			if (( ${aSOFTWARE_INSTALL_STATE[apache]} > 0 ))
+			then
+				G_DIETPI-NOTIFY 2 'Apache webserver found, enabling Allo GUI specific configuration.'
+				cat << '_EOF_' > /etc/apache2/conf-available/dietpi-allo.conf || exit 1
+<LocationMatch "^/allo/.+\.php(/|$)">
+	SetHandler "proxy:unix:/run/php/php-allo.sock|fcgi://allo"
+</LocationMatch>
+_EOF_
+				G_EXEC a2enconf dietpi-allo
+
+			elif (( ${aSOFTWARE_INSTALL_STATE[lighttpd]} > 0 ))
+			then
+				G_DIETPI-NOTIFY 2 'Lighttpd webserver found, enabling Allo GUI specific configuration.'
+				cat << '_EOF_' > /etc/lighttpd/conf-available/99-dietpi-allo.conf || exit 1
+$HTTP["url"] =~ "^/allo/" {
+	fastcgi.server = ( ".php" => ((
+		"socket" => "/run/php/php-allo.sock",
+		"broken-scriptfilename" => "enable"
+	)))
+}
+_EOF_
+				[[ -f '/etc/lighttpd/conf-enabled/99-dietpi-allo.conf' ]] || G_EXEC lighty-enable-mod dietpi-allo
+
+			elif (( ${aSOFTWARE_INSTALL_STATE[nginx]} > 0 ))
+			then
+				G_DIETPI-NOTIFY 2 'Nginx webserver found, enabling Allo GUI specific configuration.'
+				cat << '_EOF_' > /etc/nginx/sites-dietpi/dietpi-allo.conf || exit 1
+location ^~ /allo/ {
+	location ~ \.php(?:$|/) {
+		include snippets/fastcgi-php.conf;
+		fastcgi_pass unix:/run/php/php-allo.sock;
+	}
+}
+_EOF_
+			fi
 
 			# Redirect to web interface by default
 			G_EXEC rm -f /var/www/index\.*
@@ -14199,6 +14386,7 @@ _EOF_
 		then
 			Remove_Service roonserver 1 1
 			[[ -f '/etc/sudoers.d/roonserver' ]] && G_EXEC rm /etc/sudoers.d/roonserver
+			[[ -f '/usr/local/sbin/dietpi-roonserver-cifs' ]] && G_EXEC rm /usr/local/sbin/dietpi-roonserver-cifs
 			[[ -d '/opt/roonserver' ]] && G_EXEC rm -R /opt/roonserver
 			[[ -d '/var/log/roonserver' ]] && G_EXEC rm -R /var/log/roonserver
 			[[ -d '/mnt/dietpi_userdata/roonserver' ]] && G_EXEC rm -R /mnt/dietpi_userdata/roonserver
@@ -15070,6 +15258,17 @@ _EOF_
 			G_EXEC rm -Rf /var/www/allo
 			[[ -d '/opt/allo' ]] && G_EXEC rm -R /opt/allo
 			[[ -f '/etc/sudoers.d/allo' ]] && G_EXEC rm /etc/sudoers.d/allo
+			# PHP-FPM pool
+			G_EXEC rm -f /etc/php/*/fpm/pool.d/allo.conf
+			# Webserver configs
+			command -v a2disconf > /dev/null && a2disconf dietpi-allo
+			[[ -f '/etc/apache2/conf-available/dietpi-allo.conf' ]] && G_EXEC rm /etc/apache2/conf-available/dietpi-allo.conf
+			command -v lighty-disable-mod > /dev/null && lighty-disable-mod dietpi-allo
+			[[ -f '/etc/lighttpd/conf-available/99-dietpi-allo.conf' ]] && G_EXEC rm /etc/lighttpd/conf-available/99-dietpi-allo.conf
+			[[ -f '/etc/nginx/sites-dietpi/dietpi-allo.conf' ]] && G_EXEC rm /etc/nginx/sites-dietpi/dietpi-allo.conf
+			# User
+			getent passwd allo > /dev/null && G_EXEC userdel allo
+			getent group allo > /dev/null && G_EXEC groupdel allo
 			# Database
 			Remove_Database allo
 			# Mark full version as uninstalled
