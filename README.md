@@ -342,6 +342,7 @@ Links to hardware and software manufacturers, sources and build instructions use
 - [Podman](https://github.com/podman-container-tools/podman)
 - [Tvheadend](https://github.com/tvheadend/tvheadend)
 - [NextExplorer](https://github.com/cerede2000/NextExplorer)
+- [SearXNG](https://github.com/searxng/searxng)
 
 ---
 

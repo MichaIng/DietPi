@@ -258,6 +258,7 @@ Process_Software()
 			'sambaclient') aCOMMANDS[$i]='smbclient -V';;
 			'sambaserver') aSERVICES[$i]='smbd' aTCP[$i]='139 445' aUDP[$i]='137 138';;
 			'scrypted') aSERVICES[$i]='scrypted' aTCP[$i]='10443 11080 10081';; # ports: https (secure), http (insecure), debug
+			'searxng') aSERVICES[$i]='searxng' aTCP[$i]='8889' aCOMMANDS[$i]='curl -sSf '\''http://127.0.0.1:8889/config'\'' | grep -o '\''"version":"20[0-9.+a-f]*"'\';;
 			'sftpserver') aCOMMANDS[$i]='/usr/lib/sftp-server -h 2>&1 | grep '\''^usage:'\';;
 			'shairportsync') aSERVICES[$i]='shairport-sync' aTCP[$i]='5000';; # AirPlay 2 would be TCP port 7000
 			'snapcastclient') aSERVICES[$i]='snapclient';;
@@ -346,6 +347,7 @@ do
 		'vaultwarden') Process_Software sqlite;;
 		'immich') Process_Software ffmpeg nodejs redis postgresql;;
 		'paperlessngx') Process_Software redis python3;;
+		'searxng') Process_Software python3;;
 		'virtualhere'|'cups') Process_Software avahidaemon;;
 		'lasp') Process_Software apache sqlite php;;
 		'lamp') Process_Software apache mariadb php;;
