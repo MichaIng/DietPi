@@ -954,6 +954,15 @@ Names are accepted as well, e.g. "Node-RED". Legacy numeric IDs are still suppor
 		aSOFTWARE_CATX[$software_id]=4
 		aSOFTWARE_DOCS[$software_id]='https://dietpi.com/docs/software/cloud/#file-browser'
 		#------------------
+		software_id='nextexplorer'
+		aSOFTWARE_NAME[$software_id]='NextExplorer'
+		aSOFTWARE_DESC[$software_id]='modern, self-hosted file explorer'
+		aSOFTWARE_CATX[$software_id]=4
+		aSOFTWARE_DOCS[$software_id]='https://dietpi.com/docs/software/cloud/#nextexplorer'
+		aSOFTWARE_DEPS[$software_id]='ffmpeg nodejs'
+		# - ARMv6/7/RISC-V: https://github.com/cerede2000/NextExplorer/releases
+		(( $G_HW_ARCH == 3 || $G_HW_ARCH == 10 )) || aSOFTWARE_AVAIL_G_HW_ARCH[$software_id,$G_HW_ARCH]=0
+		#------------------
 		software_id='homebox'
 		aSOFTWARE_ID_LEGACY[219]=$software_id
 		aSOFTWARE_NAME[$software_id]='HomeBox'
@@ -12026,6 +12035,143 @@ WantedBy=multi-user.target
 _EOF_
 		fi
 
+		if To_Install nextexplorer nextexplorer
+		then
+			# APT deps
+			aDEPS=('ripgrep' 'poppler-utils' 'libimage-exiftool-perl' 'rsync')
+			(( $G_DISTRO > 7 )) && aDEPS+=('7zip' '7zip-rar') || aDEPS+=('p7zip-full' 'p7zip-rar')
+
+			# Download
+			case $G_HW_ARCH in
+				3) local arch='arm64';;
+				*) local arch='x64';;
+			esac
+			local fallback_url="https://github.com/cerede2000/NextExplorer/releases/download/v4.4.0/nextexplorer-4.4.0-linux-$arch-minimal.tar.gz"
+			Download_Install "$(curl -sSfL 'https://api.github.com/repos/cerede2000/NextExplorer/releases/latest' | grep -Po "\"browser_download_url\": *\"\K[^\"]*\/nextexplorer-[0-9][^\"\/]*-linux-$arch-minimal\.tar\.gz(?=\")")"
+
+			# User: needed before the rebuild, which is done as service user
+			Create_User -G dietpi,render -d /mnt/dietpi_userdata/nextexplorer nextexplorer
+
+			# Rebuild better-sqlite3 while still in tmpfs, if the release was built for another Node.js major version
+			# - It is the only module bound to the Node.js ABI: sharp uses Node-API, node-pty ships prebuilds for all ABIs.
+			# - better-sqlite3 obtains a prebuilt binary for the installed Node.js version, else compiles it.
+			G_EXEC cd nextexplorer-*
+			local node_major=$(node -v) majors
+			node_major=${node_major#v} node_major=${node_major%%.*}
+			read -rd '' majors < NODE_MAJORS
+			if [[ " ${majors//$'\n'/ } " != *" $node_major "* ]]
+			then
+				# Use a temporary home dir inside the source tree for the npm cache, as the actual one does not exist yet on fresh installs. It is removed along with the source tree.
+				local home=$(mktemp -d -p "$PWD")
+				G_EXEC chown -R nextexplorer:nextexplorer .
+				G_EXEC_OUTPUT=1 G_EXEC setpriv --re{u,g}id='nextexplorer' --clear-groups --reset-env -- env HOME="$home" npm rebuild --prefix "$PWD/app" --no-audit --dangerously-allow-all-scripts better-sqlite3
+			fi
+			# - Files are owned by the build user of the archive
+			G_EXEC chown -R 0:0 app
+			G_EXEC cd "$G_WORKING_DIR"
+
+			# Install
+			[[ -d '/opt/nextexplorer' ]] && G_EXEC rm -R /opt/nextexplorer
+			G_EXEC mv nextexplorer-*/app /opt/nextexplorer
+			G_EXEC rm -R nextexplorer-*
+
+			# Data dir
+			G_EXEC mkdir -p /mnt/dietpi_userdata/nextexplorer
+			G_EXEC chown -R nextexplorer:nextexplorer /mnt/dietpi_userdata/nextexplorer
+
+			# Environment file: create on fresh installs only, and assure strict permissions, as it may contain secrets
+			if [[ ! -f '/mnt/dietpi_userdata/nextexplorer/nextexplorer.env' ]]
+			then
+				G_EXEC install -m 0600 /dev/stdin /mnt/dietpi_userdata/nextexplorer/nextexplorer.env << '_EOF_'
+# NextExplorer environment variables and secrets
+# https://cerede2000.github.io/NextExplorer/configuration/environment.html
+
+# Web interface port
+PORT=5173
+
+# Each directory inside VOLUME_ROOT is shown as a volume.
+# - Hide or protect individual directories via access rules in the admin settings of the web interface.
+# - An access rule hides NextExplorer's own data at "dietpi_userdata/nextexplorer". Its path is relative to VOLUME_ROOT, so adjust it when changing VOLUME_ROOT, if needed.
+# - A path outside of /mnt requires write access to be granted: "systemctl edit nextexplorer" => "[Service]" + "ReadWritePaths=/path"
+VOLUME_ROOT=/mnt
+
+# Web terminal: a shell on this machine as user "nextexplorer", with write access to all volumes
+#TERMINAL_ENABLED=true
+
+# Secrets
+#OIDC_CLIENT_SECRET=your-oidc-secret
+#ONLYOFFICE_SECRET=your-onlyoffice-secret
+#COLLABORA_SECRET=your-collabora-secret
+_EOF_
+			else
+				G_EXEC chmod 0600 /mnt/dietpi_userdata/nextexplorer/nextexplorer.env
+				G_EXEC chown 0:0 /mnt/dietpi_userdata/nextexplorer/nextexplorer.env
+			fi
+
+			# Database: on fresh installs, create it with the admin account "dietpi" and the global software password, and an access rule to hide NextExplorer's own data, which is otherwise served as part of the "dietpi_userdata" volume, including the database.
+			# - The password needs to be at least 6 characters long: concatenate the global software password until this is reached, e.g. "test" => "testtest".
+			# - The password is passed via STDIN, to not have it in the command-line or environment.
+			if [[ ! -f '/mnt/dietpi_userdata/nextexplorer/config/app.db' ]]
+			then
+				local password=$GLOBAL_PW
+				until (( ${#password} >= 6 )); do password+=$GLOBAL_PW; done
+				G_EXEC_DESC='Creating NextExplorer database with admin account and access rule' G_EXEC setpriv --re{u,g}id='nextexplorer' --clear-groups --reset-env -- env CONFIG_DIR=/mnt/dietpi_userdata/nextexplorer/config CACHE_DIR=/mnt/dietpi_userdata/nextexplorer/cache VOLUME_ROOT=/mnt AUTH_ADMIN_EMAIL='dietpi@dietpi.local' node -e '
+process.env.AUTH_ADMIN_PASSWORD = require("fs").readFileSync(0, "utf8").replace(/\n$/, "");
+(async () => {
+	await require("/opt/nextexplorer/src/utils/bootstrap").bootstrap();
+	await require("/opt/nextexplorer/src/services/settingsService").setSettings({ access: { rules: [{ path: "dietpi_userdata/nextexplorer", permissions: "hidden", recursive: true, appliesToAdmins: true }] } });
+	process.exit(0);
+})().catch(error => { console.error(error); process.exit(1); });' <<< "$password"
+			fi
+
+			# Service
+			cat << '_EOF_' > /etc/systemd/system/nextexplorer.service || exit 1
+[Unit]
+Description=NextExplorer (DietPi)
+Wants=network-online.target
+After=network-online.target remote-fs.target
+
+[Service]
+SyslogIdentifier=NextExplorer
+User=nextexplorer
+WorkingDirectory=/mnt/dietpi_userdata/nextexplorer
+Environment=NODE_ENV=production
+Environment=UV_THREADPOOL_SIZE=16
+Environment=TERMINAL_ENABLED=false
+Environment=CONFIG_DIR=/mnt/dietpi_userdata/nextexplorer/config
+Environment=CACHE_DIR=/mnt/dietpi_userdata/nextexplorer/cache
+# Workaround for failing systemd.automount: https://dietpi.com/forum/t/17463/22
+EnvironmentFile=-/mnt/dietpi_userdata/nextexplorer/nextexplorer.env
+ExecStartPre=/bin/test -e /mnt/dietpi_userdata/nextexplorer/nextexplorer.env
+ExecStart=/usr/local/bin/node /opt/nextexplorer/src/server.js
+
+# A file server holds a descriptor per upload, per watcher and per open file.
+LimitNOFILE=65535
+
+# Hardening
+ProtectSystem=strict
+ProtectHome=1
+PrivateTmp=1
+ProtectKernelTunables=1
+ProtectKernelModules=1
+ProtectControlGroups=1
+ProtectKernelLogs=1
+ProtectClock=1
+ProtectHostname=1
+RestrictSUIDSGID=1
+RestrictRealtime=1
+RestrictNamespaces=1
+LockPersonality=1
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+NoNewPrivileges=1
+ReadWritePaths=-/mnt
+
+[Install]
+WantedBy=multi-user.target
+_EOF_
+		fi
+
 		if To_Install homebox homebox
 		then
 			case $G_HW_ARCH in
@@ -15594,6 +15740,45 @@ _EOF_
 			Remove_Service filebrowser 1
 			[[ -d '/opt/filebrowser' ]] && G_EXEC rm -R /opt/filebrowser
 			[[ -d '/mnt/dietpi_userdata/filebrowser' ]] && G_EXEC rm -R /mnt/dietpi_userdata/filebrowser
+		fi
+
+		if To_Uninstall nextexplorer
+		then
+			Remove_Service nextexplorer 1 1
+			G_EXEC rm -Rf /opt/nextexplorer
+
+			# Trash and file versions are stored in ".nextexplorer" dirs in each volume and personal folder: obtain their root dirs from the env file before it is possibly removed
+			local line volume_root='/mnt' user_root root zone zones=()
+			if [[ -f '/mnt/dietpi_userdata/nextexplorer/nextexplorer.env' ]]
+			then
+				while read -r line
+				do
+					[[ $line =~ ^VOLUME_ROOT=[\"\']?([^\"\']+) ]] && volume_root=${BASH_REMATCH[1]}
+					[[ $line =~ ^USER_ROOT=[\"\']?([^\"\']+) ]] && user_root=${BASH_REMATCH[1]}
+				done < /mnt/dietpi_userdata/nextexplorer/nextexplorer.env
+			fi
+			for root in "${volume_root%/}" "${user_root:-${volume_root%/}/_users}"
+			do
+				for zone in "${root%/}"/*/.nextexplorer
+				do
+					[[ -f $zone/zone.json ]] && zones+=("$zone" '' 'off')
+				done
+			done
+			if (( ${#zones[@]} ))
+			then
+				G_WHIP_CHECKLIST_ARRAY=("${zones[@]}")
+				if G_WHIP_BUTTON_CANCEL_TEXT='Keep all' G_WHIP_CHECKLIST "${aSOFTWARE_NAME[$software_id]} stores the trash and earlier versions of files in hidden \".nextexplorer\" directories inside each volume.
+\nPlease select the ones you want to remove. Unselected ones are kept, including all files in their trash." && [[ $G_WHIP_RETURNED_VALUE ]]
+				then
+					mapfile -t zones <<< "$G_WHIP_RETURNED_VALUE"
+					for zone in "${zones[@]}"
+					do
+						G_EXEC rm -R "$zone"
+					done
+				fi
+			fi
+
+			G_EXEC rm -Rf /mnt/dietpi_userdata/nextexplorer
 		fi
 
 		if To_Uninstall homebox
