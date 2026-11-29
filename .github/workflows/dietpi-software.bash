@@ -256,9 +256,9 @@ Process_Software()
 			'rustdeskserver') aSERVICES[$i]='rustdesksignal rustdeskrelay' aTCP[$i]='21115 21116 21117 21118 21119' aUDP[$i]='21116';;
 			'sabnzbd') aSERVICES[$i]='sabnzbd' aTCP[$i]='8080'; (( $arch == 10 )) || aDELAY[$i]=30;; # ToDo: Solve conflict with Airsonic
 			'sambaclient') aCOMMANDS[$i]='smbclient -V';;
-			'searxng') aSERVICES[$i]='searxng' aTCP[$i]='8889';;
 			'sambaserver') aSERVICES[$i]='smbd' aTCP[$i]='139 445' aUDP[$i]='137 138';;
 			'scrypted') aSERVICES[$i]='scrypted' aTCP[$i]='10443 11080 10081';; # ports: https (secure), http (insecure), debug
+			'searxng') aSERVICES[$i]='searxng' aTCP[$i]='8889' aCOMMANDS[$i]='curl -sSf '\''http://127.0.0.1:8889/config'\'' | grep -o '\''"version":"20[0-9.+a-f]*"'\';;
 			'sftpserver') aCOMMANDS[$i]='/usr/lib/sftp-server -h 2>&1 | grep '\''^usage:'\';;
 			'shairportsync') aSERVICES[$i]='shairport-sync' aTCP[$i]='5000';; # AirPlay 2 would be TCP port 7000
 			'snapcastclient') aSERVICES[$i]='snapclient';;
