@@ -3053,9 +3053,104 @@ Patch_10_10()
 		G_EXEC systemctl --no-reload enable --now dietpi-motd.service dietpi-motd.timer
 	fi
 
+	# User data directory: Apply root owner, if the "dietpi" user owns it after having been moved, and the sticky bit, so that entries can only be renamed or removed by their owner
+	local fp_userdata=$(readlink -f /mnt/dietpi_userdata)
+	if [[ -d $fp_userdata ]]
+	then
+		G_DIETPI-NOTIFY 2 "Applying sticky bit to user data directory $fp_userdata"
+		[[ $(stat -c '%U' "$fp_userdata") == 'dietpi' ]] && G_EXEC chown 0 "$fp_userdata"
+		G_EXEC chmod +t "$fp_userdata"
+	fi
+
+	# Remove obsolete default network share mount points, if not in use
+	local dir
+	for dir in /mnt/samba /mnt/nfs_client
+	do
+		[[ -d $dir ]] || continue
+		findmnt "$dir" > /dev/null && continue
+		grep -q "[[:blank:]]${dir}[[:blank:]]" /etc/fstab && continue
+		[[ -f $dir/readme.txt ]] && G_EXEC rm "$dir/readme.txt"
+		G_EXEC rmdir --ignore-fail-on-non-empty "$dir"
+	done
+
 	# Software updates, migrations and patches
 	if [[ -f '/boot/dietpi/.installed' ]]
 	then
+		# ProFTPD: Run the daemon as "proftpd" user, aligned with fresh installs
+		if [[ -f '/etc/proftpd/proftpd.conf' ]] && grep -q '^User[[:blank:]]\+dietpi[[:blank:]]*$' /etc/proftpd/proftpd.conf && getent passwd proftpd > /dev/null
+		then
+			G_DIETPI-NOTIFY 2 'Running ProFTPD daemon as "proftpd" user'
+			G_EXEC sed --follow-symlinks -i -e 's/^User[[:blank:]]\+dietpi[[:blank:]]*$/User proftpd/' -e 's/^Group[[:blank:]]\+dietpi[[:blank:]]*$/Group nogroup/' /etc/proftpd/proftpd.conf
+			systemctl -q is-active proftpd && G_EXEC systemctl restart proftpd
+		fi
+
+		# NFS server: Map all clients to the new "nfs" user with "dietpi" primary group, aligned with fresh installs, if the default export is unchanged
+		if [[ -f '/etc/exports.d/dietpi.exports' && $(<'/etc/exports.d/dietpi.exports') == '/mnt/dietpi_userdata *(rw,async,no_root_squash,crossmnt,no_subtree_check)' ]] && grep -q '^[[:blank:]]*aSOFTWARE_INSTALL_STATE\[nfsserver\]=2' /boot/dietpi/.installed
+		then
+			G_DIETPI-NOTIFY 2 'Scheduling NFS server reinstall to map all clients to a dedicated user with "dietpi" group'
+			G_EXEC rm /etc/exports.d/dietpi.exports
+			G_EXEC eval 'echo nfsserver >> /var/lib/dietpi/dietpi-update_reinstalls'
+		fi
+
+		# Syncthing: Apply root owner to its data dir, if left in place after uninstall, so that a new user with the same UID does not gain access to it, aligned with uninstalls from now on
+		if [[ -d '/mnt/dietpi_userdata/syncthing_data' ]] && ! grep -q '^[[:blank:]]*aSOFTWARE_INSTALL_STATE\[syncthing\]=2' /boot/dietpi/.installed
+		then
+			G_DIETPI-NOTIFY 2 'Applying root owner to the data dir of the uninstalled Syncthing'
+			G_EXEC chown -R 0 /mnt/dietpi_userdata/syncthing_data
+		fi
+
+		# HTPC Manager: Reinstall to install the application to /opt/htpc-manager and run it as dedicated user
+		if grep -q '^[[:blank:]]*aSOFTWARE_INSTALL_STATE\[htpcmanager\]=2' /boot/dietpi/.installed
+		then
+			# Remove the application from /mnt/dietpi_userdata/htpc-manager, and move the data from its "userdata" subdirectory up
+			if [[ -d '/mnt/dietpi_userdata/htpc-manager/.git' ]]
+			then
+				G_DIETPI-NOTIFY 2 'Migrating HTPC Manager data to /mnt/dietpi_userdata/htpc-manager'
+				G_EXEC find /mnt/dietpi_userdata/htpc-manager -mindepth 1 -maxdepth 1 ! -name userdata -exec rm -R {} +
+				if [[ -d '/mnt/dietpi_userdata/htpc-manager/userdata' ]]
+				then
+					G_EXEC find /mnt/dietpi_userdata/htpc-manager/userdata -mindepth 1 -maxdepth 1 -exec mv -t /mnt/dietpi_userdata/htpc-manager {} +
+					G_EXEC rmdir /mnt/dietpi_userdata/htpc-manager/userdata
+				fi
+			fi
+			# Remove the venv from /opt/htpc-manager, which is now at /opt/htpc-manager_venv
+			[[ -f '/opt/htpc-manager/pyvenv.cfg' ]] && G_EXEC rm -R /opt/htpc-manager
+
+			G_DIETPI-NOTIFY 2 'Scheduling HTPC Manager reinstall to install it to /opt/htpc-manager and run it as dedicated user'
+			G_EXEC eval 'echo htpcmanager >> /var/lib/dietpi/dietpi-update_reinstalls'
+		fi
+
+		# MineOS: Reinstall to install the application to /opt/mineos, removing the old one from /mnt/dietpi_userdata/mineos/minecraft
+		if grep -q '^[[:blank:]]*aSOFTWARE_INSTALL_STATE\[mineos\]=2' /boot/dietpi/.installed
+		then
+			[[ -d '/mnt/dietpi_userdata/mineos/minecraft' ]] && G_EXEC rm -R /mnt/dietpi_userdata/mineos/minecraft
+			G_DIETPI-NOTIFY 2 'Scheduling MineOS reinstall to install it to /opt/mineos'
+			G_EXEC eval 'echo mineos >> /var/lib/dietpi/dietpi-update_reinstalls'
+		fi
+
+		# Amiberry: Reinstall to run it as dedicated user
+		if grep -q '^[[:blank:]]*aSOFTWARE_INSTALL_STATE\[amiberry\]=2' /boot/dietpi/.installed
+		then
+			# Remove obsolete pre-v6.26 config file: https://github.com/BlitterStudio/amiberry/releases/tag/v2.25
+			[[ -f '/mnt/dietpi_userdata/amiberry/conf/adfdir.conf' ]] && G_EXEC rm /mnt/dietpi_userdata/amiberry/conf/adfdir.conf
+			# Remove obsolete pre-v8.5 library and service files
+			if (( $G_HW_ARCH == 1 ))
+			then
+				[[ -e '/mnt/dietpi_userdata/amiberry/lib/libSDL2.so' ]] && G_EXEC rm -f /mnt/dietpi_userdata/amiberry/lib/libSDL2*.so{,.0.*}
+			else
+				[[ -d '/mnt/dietpi_userdata/amiberry/lib' ]] && G_EXEC rm -R /mnt/dietpi_userdata/amiberry/lib
+			fi
+			[[ -f '/etc/systemd/system/amiberry.service' ]] && G_EXEC rm /etc/systemd/system/amiberry.service
+
+			G_DIETPI-NOTIFY 2 'Scheduling Amiberry reinstall to run it as dedicated user'
+			G_EXEC eval 'echo amiberry >> /var/lib/dietpi/dietpi-update_reinstalls'
+		fi
+		if grep -q '^[[:blank:]]*aSOFTWARE_INSTALL_STATE\[amiberrylite\]=2' /boot/dietpi/.installed
+		then
+			G_DIETPI-NOTIFY 2 'Scheduling Amiberry-Lite reinstall to run it as dedicated user'
+			G_EXEC eval 'echo amiberrylite >> /var/lib/dietpi/dietpi-update_reinstalls'
+		fi
+
 		if [[ -f '/etc/fish/conf.d/dietpi.fish' ]]
 		then
 			G_DIETPI-NOTIFY 2 'Updating fish session load script /etc/fish/conf.d/dietpi.fish'

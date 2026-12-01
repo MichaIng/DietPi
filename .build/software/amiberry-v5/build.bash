@@ -115,7 +115,7 @@ G_EXEC cd "amiberry-$v_ami"
 # - Patch for latest C++
 curl -sSf 'https://github.com/BlitterStudio/amiberry/commit/d32a798.patch' | patch -p1 || Error_Exit 'Failed to apply patch to fix build with latest C++'
 # - Add lib to rpath
-G_EXEC sed --follow-symlinks -i '/^LDFLAGS = /s|$| -Wl,-rpath,/mnt/dietpi_userdata/amiberry/lib|' Makefile
+G_EXEC sed --follow-symlinks -i '/^LDFLAGS = /s|$| -Wl,-rpath,/opt/amiberry/lib|' Makefile
 G_EXEC_OUTPUT=1 G_EXEC make "-j$(nproc)" "PLATFORM=$PLATFORM" # Passing compiler flags here overrides some mandatory ones in the Makefile, where -O3 is set as well.
 G_EXEC strip --remove-section=.comment --remove-section=.note amiberry
 
@@ -125,12 +125,13 @@ G_EXEC cd /tmp
 #DIR="amiberry_$PLATFORM"
 DIR='amiberry_armv6l'
 [[ -d $DIR ]] && G_EXEC rm -R "$DIR"
-G_EXEC mkdir -p "$DIR/"{DEBIAN,mnt/dietpi_userdata/amiberry/lib,lib/systemd/system}
+G_EXEC mkdir -p "$DIR/"{DEBIAN,mnt/dietpi_userdata/amiberry,opt/amiberry/lib,lib/systemd/system}
 
-# - Copy files in place
-G_EXEC mv "/tmp/amiberry-$v_ami/"{abr,conf,controllers,data,kickstarts,plugins,savestates,screenshots,whdboot,amiberry} "$DIR/mnt/dietpi_userdata/amiberry/"
-G_EXEC cp -aL /usr/local/lib/libSDL2{,_image,_ttf}-2.0.so.0 "$DIR/mnt/dietpi_userdata/amiberry/lib/"
-G_EXEC cp -a /tmp/capsimg-master/capsimg.so "$DIR/mnt/dietpi_userdata/amiberry/lib/"
+# - Copy files in place: The executable and libraries to /opt/amiberry, config and data to the working directory /mnt/dietpi_userdata/amiberry
+G_EXEC mv "/tmp/amiberry-$v_ami/"{abr,conf,controllers,data,kickstarts,plugins,savestates,screenshots,whdboot} "$DIR/mnt/dietpi_userdata/amiberry/"
+G_EXEC mv "/tmp/amiberry-$v_ami/amiberry" "$DIR/opt/amiberry/"
+G_EXEC cp -aL /usr/local/lib/libSDL2{,_image,_ttf}-2.0.so.0 "$DIR/opt/amiberry/lib/"
+G_EXEC cp -a /tmp/capsimg-master/capsimg.so "$DIR/opt/amiberry/lib/"
 
 # - systemd service
 cat << '_EOF_' > "$DIR/lib/systemd/system/amiberry.service"
@@ -139,12 +140,15 @@ Description=Amiberry Amiga Emulator (DietPi)
 Documentation=https://github.com/BlitterStudio/amiberry/wiki
 
 [Service]
+User=amiberry
 WorkingDirectory=/mnt/dietpi_userdata/amiberry
 StandardInput=tty
 TTYPath=/dev/tty3
-ExecStartPre=/bin/chvt 3
-ExecStart=/mnt/dietpi_userdata/amiberry/amiberry
-ExecStopPost=/bin/chvt 1
+ExecStartPre=+/bin/chvt 3
+ExecStart=/opt/amiberry/amiberry
+ExecStopPost=+/bin/chvt 1
+# On ARM, Amiberry exits with code 1 on SIGTERM, while SIGINT is handled via SDL as a regular quit event
+KillSignal=SIGINT
 
 [Install]
 WantedBy=local-fs.target
@@ -152,6 +156,34 @@ _EOF_
 
 # - conffiles
 echo '/mnt/dietpi_userdata/amiberry/conf/amiberry.conf' > "$DIR/DEBIAN/conffiles"
+
+# - postinst
+cat << '_EOF_' > "$DIR/DEBIAN/postinst" || exit 1
+#!/bin/dash -e
+if [ -d '/run/systemd/system' ]
+then
+	# Grant access to graphics, audio and input devices, and the virtual terminal
+	groups=''
+	for group in audio input render tty video
+	do
+		getent group "$group" > /dev/null && groups="$groups,$group"
+	done
+	groups=${groups#,}
+
+	if getent passwd amiberry > /dev/null
+	then
+		echo 'Configuring Amiberry service user "amiberry" ...'
+		usermod -aG "$groups" -d /mnt/dietpi_userdata/amiberry -s /usr/sbin/nologin amiberry
+	else
+		echo 'Creating Amiberry service user "amiberry" ...'
+		useradd -rMU -G "$groups" -d /mnt/dietpi_userdata/amiberry -s /usr/sbin/nologin amiberry
+	fi
+
+	# Change the owner only, to keep the "dietpi" group of the kickstarts dir, which allows uploads via file servers.
+	echo 'Setting up Amiberry data dir "/mnt/dietpi_userdata/amiberry" ...'
+	find /mnt/dietpi_userdata/amiberry ! -user amiberry -exec chown -h amiberry {} +
+fi
+_EOF_
 
 # - prerm
 cat << '_EOF_' > "$DIR/DEBIAN/prerm"
@@ -165,12 +197,27 @@ fi
 _EOF_
 
 # - postrm
-cat << '_EOF_' > "$DIR/DEBIAN/postrm"
+cat << '_EOF_' > "$DIR/DEBIAN/postrm" || exit 1
 #!/bin/dash -e
-if [ "$1" = 'purge' ] && [ -d '/etc/systemd/system/amiberry.service.d' ]
+if [ "$1" = 'purge' ]
 then
-	echo 'Removing Amiberry systemd service overrides ...'
-	rm -Rv /etc/systemd/system/amiberry.service.d
+	if [ -d '/etc/systemd/system/amiberry.service.d' ]
+	then
+		echo 'Removing Amiberry systemd service overrides ...'
+		rm -Rv /etc/systemd/system/amiberry.service.d
+	fi
+
+	if getent passwd amiberry > /dev/null
+	then
+		echo 'Removing Amiberry service user "amiberry" ...'
+		userdel amiberry
+	fi
+
+	if getent group amiberry > /dev/null
+	then
+		echo 'Removing Amiberry service group "amiberry" ...'
+		groupdel amiberry
+	fi
 fi
 _EOF_
 
@@ -217,7 +264,7 @@ G_CONFIG_INJECT 'Installed-Size: ' "Installed-Size: $(du -sk "$DIR" | mawk '{pri
 G_EXEC chown -R 0:0 "$DIR"
 G_EXEC find "$DIR" -type f -exec chmod 0644 {} +
 G_EXEC find "$DIR" -type d -exec chmod 0755 {} +
-G_EXEC chmod +x "$DIR/mnt/dietpi_userdata/amiberry/amiberry" "$DIR/DEBIAN/"{prerm,postrm}
+G_EXEC chmod +x "$DIR/opt/amiberry/amiberry" "$DIR/DEBIAN/"{postinst,prerm,postrm}
 
 # Build DEB package
 G_EXEC_OUTPUT=1 G_EXEC dpkg-deb -b "$DIR"
