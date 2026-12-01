@@ -31,7 +31,7 @@ $FP_SCRIPT	rpi-opengl		enable/disable/vc4-kms-v3d/vc4-fkms-v3d
 $FP_SCRIPT	rpi3_usb_boot		enable
 $FP_SCRIPT	rpi-eeprom		Update RPi 4/5 EEPROM bootloader and USB firmware
 $FP_SCRIPT	vf2-spi-update		Update StarFive VisionFive 2 SPI bootloader
-$FP_SCRIPT	flash-u-boot-mmc	[<device_path>] Flash U-Boot binary to eMMC/SD card, taking device path as optional argument, else flashes to /boot drive
+$FP_SCRIPT	flash-u-boot-mmc	[<device_path>] [--force] Flash U-Boot binary to eMMC/SD card, taking device path as optional argument, else flashes to /boot drive. Skipped if it would overlap a partition, unless --force is given
 $FP_SCRIPT	gpudriver		none|intel|nvidia|amd|custom
 $FP_SCRIPT	qemu-guest-agent|qga	enable/disable
 $FP_SCRIPT	keyboard		[<layout>|autosetup] Apply input layout, dietpi.txt setting, or show menu to select one
@@ -245,13 +245,62 @@ _EOF_
 	#/////////////////////////////////////////////////////////////////////////////////////
 	Flash_U-Boot_MMC()
 	{
+		local force=0
+		if [[ $INPUT_DEVICE_VALUE == '--force' ]]
+		then
+			force=1 INPUT_DEVICE_VALUE=$INPUT_ADDITIONAL
+
+		elif [[ $INPUT_ADDITIONAL == '--force' ]]
+		then
+			force=1
+		fi
 		[[ -f '/usr/lib/u-boot/platform_install.sh' ]] || { G_DIETPI-NOTIFY 1 'Flash script /usr/lib/u-boot/platform_install.sh not found. Aborting ...'; return 1; }
 		[[ $INPUT_DEVICE_VALUE ]] || INPUT_DEVICE_VALUE=$(lsblk -npo PKNAME "$(findmnt -Ufvnro SOURCE -T /boot)")
 		[[ -b $INPUT_DEVICE_VALUE ]] || { G_DIETPI-NOTIFY 1 "Block device \"$INPUT_DEVICE_VALUE\" not found. Aborting ..."; return 1; }
 		# shellcheck disable=SC1091
 		. /usr/lib/u-boot/platform_install.sh || return 1
-		# Do not mute progress and error messages
-		eval "$(declare -f write_uboot_platform | sed -E -e 's# > /dev/null 2>&1##g' -e 's/status=(none|noxfer)/status=progress/g')"
+		# Do not mute progress and error messages, assure that dd does not truncate files and flushes writes, return instead of exiting the script on errors
+		eval "$(declare -f write_uboot_platform | sed -E -e 's| > /dev/null 2>&1||g' -e 's/status=(none|noxfer)/status=progress/g' -e 's/\bdd /dd conv=notrunc,fsync status=progress /g' -e 's/\bexit\b/return/g')"
+
+		# Assure that U-Boot does not overwrite any partition or filesystem, e.g. if the rootfs was moved manually to a drive with a lower partition offset than our images have
+		if (( $force ))
+		then
+			G_DIETPI-NOTIFY 2 'Skipping partition overlap check as requested'
+
+		# Flash blindly if the block device cannot be read, e.g. within a container
+		elif ! dd if="$INPUT_DEVICE_VALUE" of=/dev/null bs=512 count=1 status=none 2> /dev/null
+		then
+			G_DIETPI-NOTIFY 2 "Cannot read from $INPUT_DEVICE_VALUE, skipping partition overlap check"
+		else
+			# Dry run into a sparse file in the working dir (tmpfs): its size is the highest byte which would be written, since conv=notrunc is enforced above
+			local end start
+			# shellcheck disable=SC2154
+			if ! write_uboot_platform "$DIR" "$G_WORKING_DIR/u-boot.img" &> /dev/null
+			then
+				rm -f "$G_WORKING_DIR/u-boot.img"
+				G_DIETPI-NOTIFY 1 "Failed to evaluate where U-Boot would be written to $INPUT_DEVICE_VALUE. If you are sure that it does not overlap any partition, use --force. Aborting ..."
+				return 1
+			fi
+			end=$(stat -c %s "$G_WORKING_DIR/u-boot.img" 2> /dev/null) || end=0
+			rm -f "$G_WORKING_DIR/u-boot.img"
+			# Lowest partition start: partx reads the partition table from the device, also for loop devices without partition scanning
+			start=$(partx -gbo START "$INPUT_DEVICE_VALUE" 2> /dev/null | sort -n | head -1)
+			if [[ $start ]]
+			then
+				start=$(( start * 512 ))
+
+			# No partition table, but filesystem on the whole device
+			elif [[ $(blkid -po value -s TYPE "$INPUT_DEVICE_VALUE") ]]
+			then
+				start=0
+			fi
+			if [[ $start ]] && (( $end > $start ))
+			then
+				G_DIETPI-NOTIFY 1 "U-Boot would be written up to byte $end of $INPUT_DEVICE_VALUE, but the first partition or filesystem starts at byte $start. Skipping U-Boot flash to protect your data. If this device is not used to boot, this can be safely ignored."
+				return 0
+			fi
+		fi
+
 		# shellcheck disable=SC2154
 		write_uboot_platform "$DIR" "$INPUT_DEVICE_VALUE"
 	}
