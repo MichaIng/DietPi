@@ -1020,6 +1020,8 @@ $grey─────────────────────────
 
 			# Enter error handler menu loop in interactive mode
 			local last_whip_menu_item sent_bug_report fp_error_report='/tmp/G_EXEC_ERROR_REPORT' dietpi_version="v$G_DIETPI_VERSION_CORE.$G_DIETPI_VERSION_SUB.$G_DIETPI_VERSION_RC ($G_GITOWNER/$G_GITBRANCH)"
+			# Raw command string, as given by the caller, before G_EXEC_PRE_FUNC might have replaced e.g. masked passwords
+			local rcommand=${ecommand//\\\\/\\}
 			[[ $G_INTERACTIVE == 1 ]] && while :
 			do
 				G_WHIP_MENU_ARRAY=('Retry' ': Re-run the last command that failed')
@@ -1041,7 +1043,7 @@ $grey─────────────────────────
 				# Show "Ignore" on cancel button if $G_EXEC_NOEXIT=1 is given, else "Exit"
 				[[ $G_EXEC_NOEXIT == 1 ]] && G_WHIP_BUTTON_CANCEL_TEXT='Ignore' || G_WHIP_BUTTON_CANCEL_TEXT='Exit'
 				G_WHIP_DEFAULT_ITEM=${last_whip_menu_item:-Retry}
-				G_WHIP_MENU "${G_EXEC_DESC:+$(mawk '{gsub("\\\e[[0-9][;0-9]*m","");print}' <<< "$G_EXEC_DESC")\n} - Command: ${acommand[*]}
+				G_WHIP_MENU "${G_EXEC_DESC:+$(mawk '{gsub("\\\e[[0-9][;0-9]*m","");print}' <<< "$G_EXEC_DESC")\n} - Command: $rcommand
  - Exit code: $exit_code
  - DietPi version: $dietpi_version | HW_MODEL: $G_HW_MODEL | HW_ARCH: $G_HW_ARCH | DISTRO: $G_DISTRO
  - Error log:
@@ -1073,7 +1075,7 @@ $(<"$fp_log")" || break # Exit error handler menu loop on cancel
 				elif [[ $G_WHIP_RETURNED_VALUE == 'Send report' ]]; then
 
 					# Store error details to append to bug report upload
-					G_BUG_REPORT -c "${acommand[*]}" -? "$exit_code" > "$fp_error_report"
+					G_BUG_REPORT -c "$rcommand" -? "$exit_code" > "$fp_error_report"
 
 					# Send report
 					/boot/dietpi/dietpi-bugreport 1 && sent_bug_report=1
@@ -1094,7 +1096,7 @@ Press any key to continue...'
 						sed --follow-symlinks -i "/^- Date           | /a\- Bug report     | $G_HW_UUID" "$fp_error_report"
 						cat "$fp_error_report"
 					else
-						G_BUG_REPORT -c "${acommand[*]}" -? "$exit_code"
+						G_BUG_REPORT -c "$rcommand" -? "$exit_code"
 					fi
 					echo -e '\e[41m---------------------------------------------------------------------\e[0m'
 					read -rp '
@@ -1102,7 +1104,7 @@ Press any key to continue...'
 
 				elif [[ $G_WHIP_RETURNED_VALUE == 'Change command' ]]; then
 
-					G_WHIP_DEFAULT_ITEM=${acommand[*]}
+					G_WHIP_DEFAULT_ITEM=$rcommand
 					if G_WHIP_INPUTBOX 'Please enter/alter the command to be executed.
 \nNB: Please only use this solution if you know for sure that it will not cause follow up issues from the originating script. It will e.g. allow you to continue a certain software install, but if you edit the download link, the originating script might expect files which are not present.
 \nUse this with caution!'; then
@@ -2188,6 +2190,7 @@ Press any key to continue...'
 		[[ -t 0 || -t 1 ]] && yellow='\e[33m' reset='\e[0m'
 
 		# Replace password string by asterisks in output string
+		# - The unmasked setting is passed to grep and sed via STDIN only, to not show it in the process list.
 		if [[ $GCI_PASSWORD == 1 ]]
 		then
 			local password=$(sed -E "s/^.*${pattern}[[:blank:]]*//" <<< "$setting_raw")
@@ -2199,11 +2202,13 @@ Press any key to continue...'
 		{
 			[[ $after ]] && after="after line \$4\n	$after (raw escaped input)\n"
 			[[ $error ]] && error="\n\"grep\" or \"sed\" reported the following error:\n	$error\n"
+			local setting_out="$setting (escaped input)"
+			[[ $GCI_PASSWORD == 1 ]] && setting_out="${setting_raw:-(not shown, as it contains a password)}${setting_raw:+ (raw input with masked password)}"
 
 			G_WHIP_MSG "[FAILED] Syntax error
 $error
 Couldn't add setting \$2
-	$setting (escaped input)
+	$setting_out
 into file \$3
 	$file
 $after
@@ -2233,7 +2238,7 @@ NB:
 				# shellcheck disable=SC2015
 				G_DIETPI-NOTIFY 0 "Current setting in $yellow$file$reset will be preserved: $yellow$([[ $GCI_PASSWORD == 1 ]] && echo "${setting_raw//\\/\\\\}" || grep -Em1 "^[[:blank:]]*$pattern" "$file" | sed 's|\\|\\\\|g')$reset"
 
-			elif error=$(grep -Eq "^[[:blank:]]*$setting$" "$file" 2>&1)
+			elif error=$(grep -Eqf - "$file" 2>&1 <<< "^[[:blank:]]*$setting$")
 			then
 				# shellcheck disable=SC2015
 				G_DIETPI-NOTIFY 0 "Desired setting in $yellow$file$reset was already set: $yellow$([[ $GCI_PASSWORD == 1 ]] && echo "${setting_raw//\\/\\\\}" || grep -Em1 "^[[:blank:]]*$pattern" "$file" | sed 's|\\|\\\\|g')$reset"
@@ -2242,13 +2247,20 @@ NB:
 			then
 				[[ $error ]] && { syntax_error; return 1; }
 
+				local lines
+				if [[ $GCI_PASSWORD == 1 ]]
+				then
+					lines=$(grep -En "^[[:blank:]]*$pattern" "$file" | sed -E "s/^([0-9]+:.*${pattern}[[:blank:]]*).*$/\1****/")
+				else
+					lines=$(grep -En "^[[:blank:]]*$pattern" "$file")
+				fi
 				G_WHIP_MSG "[FAILED] Setting was found multiple times
 \nThe pattern \$1
 	$(sed -E "c\\$pattern" <<< '')
 was found multiple times in file \$3
 	$file
 \n____________
-$(grep -En "^[[:blank:]]*$pattern" "$file")
+$lines
 ____________
 \nEither the pattern \$1 needs to be more specific or the desired setting can appear multiple times by design and it cannot be predicted which instance to edit.
 Please retry with more specific parameter \$1 or apply the setting manually:
@@ -2257,7 +2269,7 @@ Please retry with more specific parameter \$1 or apply the setting manually:
 				[[ $error ]] && { syntax_error; return 1; }
 
 				[[ $GCI_BACKUP == 1 && ! -f $file.bak ]] && cp -a "$file" "$file.bak" && G_DIETPI-NOTIFY 2 "Config file backup created: $yellow$file.bak$reset"
-				error=$(sed --follow-symlinks -Ei "0,/^[[:blank:]]*$pattern.*$/s//$setting/" "$file" 2>&1) || { syntax_error; return 1; }
+				error=$(sed --follow-symlinks -Ei -f - "$file" 2>&1 <<< "0,/^[[:blank:]]*$pattern.*$/s//$setting/") || { syntax_error; return 1; }
 				G_DIETPI-NOTIFY 0 "Setting in $yellow$file$reset adjusted: $yellow${setting_raw//\\/\\\\}$reset"
 			fi
 
@@ -2266,7 +2278,7 @@ Please retry with more specific parameter \$1 or apply the setting manually:
 			[[ $error ]] && { syntax_error; return 1; }
 
 			[[ $GCI_BACKUP == 1 && ! -f $file.bak ]] && cp -a "$file" "$file.bak" && G_DIETPI-NOTIFY 2 "Config file backup created: $yellow$file.bak$reset"
-			error=$(sed --follow-symlinks -Ei "0,/^[[:blank:]#;]*$pattern.*$/s//$setting/" "$file" 2>&1) || { syntax_error; return 1; }
+			error=$(sed --follow-symlinks -Ei -f - "$file" 2>&1 <<< "0,/^[[:blank:]#;]*$pattern.*$/s//$setting/") || { syntax_error; return 1; }
 			G_DIETPI-NOTIFY 0 "Comment in $yellow$file$reset converted to setting: $yellow${setting_raw//\\/\\\\}$reset"
 		else
 			[[ $error ]] && { syntax_error; return 1; }
@@ -2276,7 +2288,7 @@ Please retry with more specific parameter \$1 or apply the setting manually:
 				if error=$(grep -Eq "^[[:blank:]]*$after" "$file" 2>&1)
 				then
 					[[ $GCI_BACKUP == 1 && ! -f $file.bak ]] && cp -a "$file" "$file.bak" && G_DIETPI-NOTIFY 2 "Config file backup created: $yellow$file.bak$reset"
-					error=$(sed --follow-symlinks -Ei "0,/^[[:blank:]]*$after.*$/s//&\n$setting/" "$file" 2>&1) || { syntax_error; return 1; }
+					error=$(sed --follow-symlinks -Ei -f - "$file" 2>&1 <<< "0,/^[[:blank:]]*$after.*$/s//&\n$setting/") || { syntax_error; return 1; }
 					G_DIETPI-NOTIFY 0 "Added setting $yellow${setting_raw//\\/\\\\}$reset to $yellow$file$reset after line $yellow$(grep -Em1 "^[[:blank:]]*$after" "$file" | sed 's|\\|\\\\|g')$reset"
 				else
 					[[ $error ]] && { syntax_error; return 1; }
@@ -2293,7 +2305,7 @@ could not be found in file \$3
 				[[ $GCI_BACKUP == 1 && ! -f $file.bak ]] && cp -a "$file" "$file.bak" && G_DIETPI-NOTIFY 2 "Config file backup created: $yellow$file.bak$reset"
 				# The following sed does not work on empty files, hence add some dummy comment in case:
 				[[ -s $file ]] || echo '# Added by DietPi:' >> "$file"
-				error=$(sed --follow-symlinks -Ei "\$a\\$setting" "$file" 2>&1) || { syntax_error; return 1; }
+				error=$(sed --follow-symlinks -Ei -f - "$file" 2>&1 <<< "\$a\\$setting") || { syntax_error; return 1; }
 				G_DIETPI-NOTIFY 0 "Added setting $yellow${setting_raw//\\/\\\\}$reset to end of file $yellow$file$reset"
 			fi
 		fi

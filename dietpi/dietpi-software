@@ -2742,7 +2742,7 @@ _EOF_
 			local options='-rMU'
 			[[ $group_primary ]] && options='-rMN'
 			G_EXEC useradd "$options" ${group_primary:+-g "$group_primary"} ${groups:+-G "$groups"} -d "${home:-/nonexistent}" -s "${shell:-$(command -v nologin)}" "$user"
-			[[ $password ]] && G_EXEC_DESC="Applying user password: \e[33m${password//?/*}\e[0m" G_EXEC eval "chpasswd <<< '$user:$password'"
+			[[ $password ]] && G_EXEC_DESC="Applying user password: \e[33m${password//?/*}\e[0m" G_EXEC chpasswd <<< "$user:$password"
 		fi
 	}
 
@@ -4627,7 +4627,7 @@ sudo sysctl -p /etc/sysctl.d/98-dietpi-redis.conf'
 			then
 				G_DIETPI-NOTIFY 2 'phpMyAdmin MariaDB database found, will NOT overwrite.'
 			else
-				/boot/dietpi/func/create_mysql_db phpmyadmin phpmyadmin "$GLOBAL_PW"
+				/boot/dietpi/func/create_mysql_db phpmyadmin phpmyadmin <<< "$GLOBAL_PW"
 				mysql phpmyadmin < /var/www/phpmyadmin/sql/create_tables.sql
 				# Since "root" user cannot be used for login (unix_socket authentication), grant full admin privileges to "phpmyadmin"
 				mysql -e 'grant all privileges on *.* to phpmyadmin@localhost with grant option;'
@@ -4739,8 +4739,8 @@ _EOF_
 				# Register admin user
 				G_EXEC systemctl daemon-reload
 				G_EXEC systemctl start synapse
-				G_EXEC_PRE_FUNC(){ acommand[4]="$GLOBAL_PW"; } # Mask password in console output
-				G_EXEC_OUTPUT=1 G_EXEC /opt/synapse/bin/register_new_matrix_user -u "$username" -p "${GLOBAL_PW//?/X}" -a -c homeserver.yaml 'http://127.0.0.1:8008'
+				# - The password is passed via STDIN, to not show it in the process list.
+				G_EXEC_OUTPUT=1 G_EXEC /opt/synapse/bin/register_new_matrix_user -u "$username" --password-file /dev/stdin -a -c homeserver.yaml 'http://127.0.0.1:8008' <<< "$GLOBAL_PW"
 
 				G_EXEC cd "$G_WORKING_DIR"
 				unset -v servername username
@@ -4847,7 +4847,7 @@ _EOF_
 			fi
 
 			# Preserve old database name
-			[[ -d '/mnt/dietpi_userdata/mysql/phpbb3' ]] || /boot/dietpi/func/create_mysql_db phpbb phpbb "$GLOBAL_PW"
+			[[ -d '/mnt/dietpi_userdata/mysql/phpbb3' ]] || /boot/dietpi/func/create_mysql_db phpbb phpbb <<< "$GLOBAL_PW"
 
 			# Permissions: The web-based installer writes setup and database access information to this file. Upload, cache and store directories are shipped with 777 modes already.
 			G_EXEC chown www-data "/var/www/$PHPBB_LOC/config.php"
@@ -4880,7 +4880,13 @@ _EOF_
 			if [[ ! -f '/etc/yacy/DATA/SETTINGS/yacy.conf' ]]
 			then
 				Create_Config /etc/yacy/DATA/SETTINGS/yacy.conf yacy
-				/etc/yacy/bin/passwd.sh "$GLOBAL_PW"
+				# - Apply the password hash like bin/passwd.sh does, but pass the password via STDIN only, to not show it in the process list.
+				local user realm hash
+				user=$(sed -n '/^adminAccountUserName=/{s/^[^=]*=//;s/\r$//;p;q}' /etc/yacy/DATA/SETTINGS/yacy.conf)
+				realm=$(sed -n '/^adminRealm=/{s/^[^=]*=//;s/\r$//;p;q}' /etc/yacy/DATA/SETTINGS/yacy.conf)
+				hash=$(printf '%s' "${user:-admin}:${realm:-YaCy}:$GLOBAL_PW" | md5sum) hash=${hash%% *}
+				GCI_PASSWORD=1 G_CONFIG_INJECT 'adminAccountBase64MD5=' "adminAccountBase64MD5=MD5:$hash" /etc/yacy/DATA/SETTINGS/yacy.conf
+				unset -v user realm hash
 			fi
 
 			G_DIETPI-NOTIFY 2 'Limiting journal log level to WARNING'
@@ -5160,10 +5166,9 @@ _EOF_
 			# Config
 			if [[ ! -f '/mnt/dietpi_userdata/ocis/ocis.yaml' ]]
 			then
-				# Replace password strings internally to avoid printing it to console
-				G_EXEC_PRE_FUNC(){ acommand[13]="$GLOBAL_PW"; }
-				G_EXEC_POST_FUNC(){ sed --follow-symlinks -i "/^ *password/s/:.*/: ${GLOBAL_PW//?/X}/" "$fp_log"; cat "$fp_log"; }
-				G_EXEC setpriv --re{u,g}id='ocis' --clear-groups --reset-env -- /opt/ocis/ocis init --config-path /mnt/dietpi_userdata/ocis --insecure yes --ap "${GLOBAL_PW//?/X}"
+				# The admin password is passed via STDIN and environment variable, to not show it in the process list, and masked in the output.
+				# shellcheck disable=SC2016
+				G_EXEC_OUTPUT=1 G_EXEC setpriv --re{u,g}id='ocis' --clear-groups --reset-env -- bash -c 'IFS= read -r ADMIN_PASSWORD; export ADMIN_PASSWORD; /opt/ocis/ocis init --config-path /mnt/dietpi_userdata/ocis --insecure yes | sed "/^ *password/s/:.*/: ${ADMIN_PASSWORD//?/X}/"; exit "${PIPESTATUS[0]}"' <<< "$GLOBAL_PW"
 			fi
 
 			# Env file
@@ -5367,7 +5372,7 @@ The install script will now exit. After applying one of the above, rerun dietpi-
 				G_DIETPI-NOTIFY 2 'Nextcloud database backup found, starting recovery'
 				local dbuser=$(grep -m1 "^[[:blank:]]*'dbuser'" "$config_php" | mawk -F\' '{print $4}')
 				local dbpass=$(grep -m1 "^[[:blank:]]*'dbpassword'" "$config_php" | mawk -F\' '{print $4}')
-				/boot/dietpi/func/create_mysql_db nextcloud "$dbuser" "$dbpass"
+				/boot/dietpi/func/create_mysql_db nextcloud "$dbuser" <<< "$dbpass"
 				mysql nextcloud < "$datadir/dietpi-nextcloud-database-backup.sql"
 				# Adjust database data directory entry, in case it changed due to server migration
 				local datadir_old=$(grep -m1 "^[[:blank:]]*'datadirectory'" "$config_php" | mawk -F\' '{print $4}')
@@ -5392,29 +5397,30 @@ The install script will now exit. After applying one of the above, rerun dietpi-
 
 			elif ! grep -q "'installed' => true," "$config_php" 2>/dev/null
 			then
-				local username=$(sed -n '/^[[:blank:]]*SOFTWARE_NEXTCLOUD_USERNAME=/{s/^[^=]*=//p;q}' /boot/dietpi.txt)
-				[[ $username ]] || username='admin'
+				local nc_admin=$(sed -n '/^[[:blank:]]*SOFTWARE_NEXTCLOUD_USERNAME=/{s/^[^=]*=//p;q}' /boot/dietpi.txt)
+				[[ $nc_admin ]] || nc_admin='admin'
 
 				# For MariaDB, temporary database admin user needs to be created, as 'root' uses unix_socket login, which cannot be accessed by sudo -u www-data.
 				# - Create random temporary alphanumeric 30 characters password
 				local nc_password=$(tr -dc '[:alnum:]' < /dev/random | head -c30)
-				G_EXEC mysql -e "grant all privileges on *.* to tmp_root@localhost identified by '$nc_password' with grant option;"
+				G_EXEC mysql <<< "grant all privileges on *.* to tmp_root@localhost identified by '$nc_password' with grant option;"
 
 				G_EXEC_DESC='Nextcloud occ install'
 				# - Replace password strings internally to avoid printing it to console
-				G_EXEC_PRE_FUNC(){ acommand[6]="--database-pass=$nc_password" acommand[8]="--admin-pass=$GLOBAL_PW"; }
+				# - The admin user is created with the same random password, which is replaced with the global software password hash afterwards, since occ accepts it as command argument only, which would show it in the process list.
+				G_EXEC_PRE_FUNC(){ acommand[6]="--database-pass=$nc_password" acommand[8]="--admin-pass=$nc_password"; }
 				# - Checking output for stack trace to handle internal errors that do not lead to php error exit code
 				# - Workaround Nextcloud 14.0.3 throwing an error, when data dir path contains a symlink: https://github.com/nextcloud/server/issues/12247
 				G_EXEC_POST_FUNC()
 				{
 					if (( $exit_code ))
 					then
-						grep -q 'Following symlinks is not allowed' "$fp_log" && { cp -a /var/www/nextcloud/core/skeleton/. "$datadir/$username/files/"; exit_code=0; }
+						grep -q 'Following symlinks is not allowed' "$fp_log" && { cp -a /var/www/nextcloud/core/skeleton/. "$datadir/$nc_admin/files/"; exit_code=0; }
 					else
 						grep -qi 'Stack trace' "$fp_log" && exit_code=255
 					fi
 				}
-				G_EXEC occ maintenance:install --no-interaction --database='mysql' --database-name='nextcloud' --database-user='tmp_root' --database-pass="${nc_password//?/X}" --admin-user="$username" --admin-pass="${GLOBAL_PW//?/X}" --data-dir="$datadir"
+				G_EXEC occ maintenance:install --no-interaction --database='mysql' --database-name='nextcloud' --database-user='tmp_root' --database-pass="${nc_password//?/X}" --admin-user="$nc_admin" --admin-pass="${nc_password//?/X}" --data-dir="$datadir"
 				G_EXEC mysql -e 'drop user tmp_root@localhost;'
 				unset -v nc_password
 
@@ -5453,6 +5459,17 @@ The install script will now exit. After applying one of the above, rerun dietpi-
 			# - ToDo: Configure the other settings after getting some clarification: https://github.com/nextcloud/server/pull/19023#issuecomment-660071524
 			#GCI_PRESERVE=1 G_CONFIG_INJECT "'hashingMemoryCost'" "'hashingMemoryCost' => 65536," $config_php "'hashingThreads'"
 			#GCI_PRESERVE=1 G_CONFIG_INJECT "'hashingTimeCost'" "'hashingTimeCost' => 4," $config_php "'hashingMemoryCost'"
+
+			# Apply the global software password to a new admin user, hashed by Nextcloud itself to respect the hashing options. The password is passed via STDIN, to not show it in the process list.
+			if [[ $nc_admin ]]
+			then
+				local hash
+				# shellcheck disable=SC2016
+				hash=$(setpriv --re{u,g}id='www-data' --init-groups --reset-env -- php -r 'require "/var/www/nextcloud/lib/base.php"; echo \OCP\Server::get(\OCP\Security\IHasher::class)->hash(rtrim(fgets(STDIN), "\n"));' <<< "$GLOBAL_PW")
+				[[ $hash == [0-9]'|$'* ]] || { G_DIETPI-NOTIFY 1 "Failed to apply the global software password to the Nextcloud admin user \"$nc_admin\". Please report this at: https://github.com/MichaIng/DietPi/issues. Aborting ..."; exit 1; }
+				G_EXEC_DESC="Applying global software password to Nextcloud admin user \"$nc_admin\"" G_EXEC mysql nextcloud <<< "update oc_users set password='$hash' where uid='${nc_admin//\'/\\\'}';"
+				unset -v hash
+			fi
 
 			# Convert filecache table to bigint, which is not done automatically by Nextcloud since v15
 			occ db:convert-filecache-bigint -n
@@ -6100,7 +6117,10 @@ _EOF_
 			then
 				G_EXEC systemctl start mariadb
 				# Create database user only, database will be created automatically
-				mysql -e "grant all privileges on ompd.* to ompd@localhost identified by '$GLOBAL_PW';"
+				# - Pass SQL statement via STDIN, to not show the password in the process list. Backslashes and single quotes need to be escaped.
+				local password=${GLOBAL_PW//\\/\\\\}; password=${password//\'/\\\'}
+				mysql <<< "grant all privileges on ompd.* to ompd@localhost identified by '$password';"
+				unset -v password
 				G_EXEC systemctl stop mariadb
 
 				cat << _EOF_ > /var/www/ompd/include/config.local.inc.php
@@ -6142,10 +6162,13 @@ _EOF_
 			# Icecast
 			# - Config: Set passwords if not yet done (default found)
 			# - HTML-encode characters with special meaning in XML. Icecast treats those correctly for authentication.
+			# - Pass sed script via STDIN, to not show the password in the process list.
 			local password=${GLOBAL_PW//&/\&amp;}; password=${password//</\&lt;}
-			sed --follow-symlinks -i "/<source-password>hackme/c\        <source-password>$password</source-password>" /etc/icecast2/icecast.xml
-			sed --follow-symlinks -i "/<relay-password>hackme/c\        <relay-password>$password</relay-password>" /etc/icecast2/icecast.xml
-			sed --follow-symlinks -i "/<admin-password>hackme/c\        <admin-password>$password</admin-password>" /etc/icecast2/icecast.xml
+			sed --follow-symlinks -i -f - /etc/icecast2/icecast.xml << _EOF_
+/<source-password>hackme/c\        <source-password>$password</source-password>
+/<relay-password>hackme/c\        <relay-password>$password</relay-password>
+/<admin-password>hackme/c\        <admin-password>$password</admin-password>
+_EOF_
 			unset -v password
 			# - Service: Replace init.d service with native systemd service
 			Remove_SysV icecast2 1
@@ -6526,8 +6549,9 @@ _EOF_
 			if (( ${aSOFTWARE_INSTALL_STATE[$software_id]} == 1 ))
 			then
 				# Set web UI password: https://github.com/MichaIng/DietPi/issues/662
-				G_EXEC_PRE_FUNC(){ acommand[2]=$GLOBAL_PW; }
-				G_EXEC pihole setpassword "${GLOBAL_PW//?/X}"
+				# - Pass it via STDIN with confirmation, to not show it in the process list.
+				G_EXEC pihole setpassword <<< "$GLOBAL_PW
+$GLOBAL_PW"
 
 				# Disable pihole.log query logging: https://github.com/pi-hole/FTL/issues/614#issuecomment-510564476
 				G_EXEC pihole-FTL --config dns.queryLogging 'false'
@@ -6604,7 +6628,7 @@ _EOF_
 			then
 				dps_index=$software_id Download_Install 'AdGuardHome.yaml' /mnt/dietpi_userdata/adguardhome/AdGuardHome.yaml
 				# shellcheck disable=SC2016
-				GCI_PASSWORD=1 G_CONFIG_INJECT 'password:[[:blank:]]' "  password: $(htpasswd -bnBC 10 '' "$GLOBAL_PW" | tr -d ':\n' | sed 's/\$2y/\$2a/')" /mnt/dietpi_userdata/adguardhome/AdGuardHome.yaml
+				GCI_PASSWORD=1 G_CONFIG_INJECT 'password:[[:blank:]]' "  password: $(htpasswd -niBC 10 '' <<< "$GLOBAL_PW" | tr -d ':\n' | sed 's/\$2y/\$2a/')" /mnt/dietpi_userdata/adguardhome/AdGuardHome.yaml
 			fi
 
 			# Unbound: Configure AdGuard Home to use it
@@ -7357,8 +7381,9 @@ _EOF_
 			if [[ ! -f '/etc/mosquitto/passwd' ]]
 			then
 				G_EXEC umask 0037 # relevant for passwd mode until v2.0.18
-				G_EXEC_PRE_FUNC(){ acommand[5]=$GLOBAL_PW; }
-				G_EXEC mosquitto_passwd -c -b /etc/mosquitto/passwd mosquitto "${GLOBAL_PW//?/X}"
+				# - Pass password via STDIN with confirmation, to not show it in the process list.
+				G_EXEC mosquitto_passwd -c /etc/mosquitto/passwd mosquitto <<< "$GLOBAL_PW
+$GLOBAL_PW"
 				G_EXEC chown root:mosquitto /etc/mosquitto/passwd
 				G_EXEC chmod 0640 /etc/mosquitto/passwd # from v2.0.18 on, 0600 is the default mode, hence the "mosquitto" user has no read access
 				G_EXEC umask 0022
@@ -7569,7 +7594,7 @@ _EOF_
 			G_EXEC chown -R www-data:www-data /var/www/wordpress
 
 			# Create MariaDB database
-			/boot/dietpi/func/create_mysql_db wordpress wordpress "$GLOBAL_PW"
+			/boot/dietpi/func/create_mysql_db wordpress wordpress <<< "$GLOBAL_PW"
 		fi
 
 		if To_Install freshrss
@@ -7626,7 +7651,7 @@ _EOF_
 				# Update database password if do-install.php applies it to the FreshRSS config
 				[[ -f '/opt/FreshRSS/data/applied_migrations.txt' ]] || mysql -e "grant all privileges on \`freshrss\`.* to 'freshrss'@localhost identified by '$password';flush privileges"
 			else
-				/boot/dietpi/func/create_mysql_db freshrss freshrss "$password"
+				/boot/dietpi/func/create_mysql_db freshrss freshrss <<< "$password"
 			fi
 
 			# Set permissions for webserver access
@@ -7638,7 +7663,18 @@ _EOF_
 			setpriv --re{u,g}id='www-data' --clear-groups --reset-env -- php ./cli/prepare.php
 			setpriv --re{u,g}id='www-data' --clear-groups --reset-env -- php ./cli/do-install.php --default_user dietpi --auth_type form --environment production --title FreshRSS --db-type mysql --db-host localhost --db-user freshrss --db-password "$password" --db-base freshrss --db-prefix freshrss
 			unset -v password
-			setpriv --re{u,g}id='www-data' --clear-groups --reset-env -- php ./cli/create-user.php --user dietpi --password "$GLOBAL_PW" --api_password "$GLOBAL_PW"
+			# - If the user was created, apply the password via STDIN, like cli/update-user.php does, to not show it in the process list.
+			if setpriv --re{u,g}id='www-data' --clear-groups --reset-env -- php ./cli/create-user.php --user dietpi
+			then
+				# shellcheck disable=SC2016
+				setpriv --re{u,g}id='www-data' --clear-groups --reset-env -- php -r 'require "./cli/_cli.php";
+$username = cliInitUser("dietpi");
+$password = rtrim(fgets(STDIN), "\n");
+FreshRSS_user_Controller::updateUser($username, null, $password, []) || fail("FreshRSS could not update user password!");
+($error = FreshRSS_api_Controller::updatePassword($password)) === false || fail($error);
+invalidateHttpCache($username);
+done();' <<< "$GLOBAL_PW"
+			fi
 			setpriv --re{u,g}id='www-data' --clear-groups --reset-env -- php ./cli/actualize-user.php --user dietpi
 			setpriv --re{u,g}id='www-data' --clear-groups --reset-env -- php ./cli/db-optimize.php --user dietpi
 			G_EXEC cd "$G_WORKING_DIR"
@@ -8144,12 +8180,15 @@ _EOF_
 			G_EXEC systemctl start mariadb
 			if [[ ! -d '/mnt/dietpi_userdata/mysql/ampache' ]]
 			then
-				/boot/dietpi/func/create_mysql_db ampache ampache "$password"
+				/boot/dietpi/func/create_mysql_db ampache ampache <<< "$password"
 				# Import template
 				G_EXEC mysql ampache < /mnt/dietpi_userdata/ampache/resources/sql/ampache.sql
-				# Generate admin user: Replace password string internally to avoid printing it to console
-				G_EXEC_PRE_FUNC(){ acommand[6]=$GLOBAL_PW; }
-				G_EXEC php /mnt/dietpi_userdata/ampache/bin/cli admin:addUser -l 100 -p "${GLOBAL_PW//?/X}" dietpi
+				# Generate admin user: It is created with a random password, which is then replaced with the SHA-256 hash of the global software password, as used by Ampache. This is done via STDIN, to not show it in the process list.
+				G_EXEC php /mnt/dietpi_userdata/ampache/bin/cli admin:addUser -l 100 dietpi
+				local hash
+				hash=$(printf '%s' "$GLOBAL_PW" | sha256sum) hash=${hash%% *}
+				G_EXEC_DESC='Applying global software password to Ampache admin user "dietpi"' G_EXEC mysql ampache <<< "update user set password='$hash' where username='dietpi';"
+				unset -v hash
 				# Generate local music catalogue
 				G_EXEC_OUTPUT=1 G_EXEC php /mnt/dietpi_userdata/ampache/bin/cli run:addCatalog Music /mnt/dietpi_userdata/Music music
 				# Scan for music files
@@ -8644,7 +8683,7 @@ _EOF_
 			G_EXEC phpenmod xml mbstring pdo_mysql
 
 			# Database
-			/boot/dietpi/func/create_mysql_db baikal baikal "$GLOBAL_PW"
+			/boot/dietpi/func/create_mysql_db baikal baikal <<< "$GLOBAL_PW"
 
 			# Web server configs: http://sabre.io/baikal/install/ + https://github.com/bambocher/docker-baikal/blob/master/lighttpd.conf
 			# - Apache
@@ -8703,7 +8742,8 @@ location = /.well-known/caldav  { return 301 /baikal/html/dav.php; }' > /etc/ngi
 			G_CONFIG_INJECT 'logdays=' 'logdays=-1' "$conf"
 
 			# Set Superuser passwd: https://dietpi.com/forum/t/1371
-			"$cli" -ini "$conf" -supw "$GLOBAL_PW"
+			# - Pass it via STDIN, to not show it in the process list.
+			"$cli" -ini "$conf" -readsupw <<< "$GLOBAL_PW"
 		fi
 
 		if To_Install emby emby-server
@@ -8869,10 +8909,10 @@ _EOF_
 			# User and permissions
 			local new_user=0
 			getent passwd mineos &> /dev/null || new_user=1
-			Create_User -d /mnt/dietpi_userdata/mineos/serverdata -p "$GLOBAL_PW" mineos
+			Create_User -d /mnt/dietpi_userdata/mineos/serverdata mineos
 			G_EXEC chown -R mineos /mnt/dietpi_userdata/mineos/serverdata
-			# - Assure SHA512 password hash algorithm, as MineOS does not support yescrypt, default since Bullseye: https://github.com/hexparrot/mineos-node/issues/441
-			(( $new_user )) && G_EXEC eval "chpasswd --crypt-method SHA512 <<< 'mineos:$GLOBAL_PW'"
+			# - Use SHA512 password hash algorithm, as MineOS does not support yescrypt, default since Bullseye: https://github.com/hexparrot/mineos-node/issues/441
+			(( $new_user )) && G_EXEC_DESC="Applying user password: \e[33m${GLOBAL_PW//?/*}\e[0m" G_EXEC chpasswd --crypt-method SHA512 <<< "mineos:$GLOBAL_PW"
 		fi
 
 		if To_Install qbittorrent qbittorrent
@@ -9033,7 +9073,7 @@ _EOF_
 				G_EXEC a2enmod auth_basic authn_file authz_user proxy_scgi
 
 				# Enable HTTP authentication and rTorrent access via SCGI
-				[[ -f '/etc/.rutorrent-htaccess' ]] || htpasswd -cb /etc/.rutorrent-htaccess root "$GLOBAL_PW"
+				[[ -f '/etc/.rutorrent-htaccess' ]] || htpasswd -ci /etc/.rutorrent-htaccess root <<< "$GLOBAL_PW"
 				cat << '_EOF_' > /etc/apache2/sites-available/dietpi-rutorrent.conf
 <Directory /var/www/rutorrent>
 	AllowOverride All
@@ -9097,7 +9137,7 @@ _EOF_
 			elif (( ${aSOFTWARE_INSTALL_STATE[nginx]} > 0 ))
 			then
 				# "openssl passwd -5" (sha256, even "-6" sha512) can be used from Buster on.
-				[[ -f '/etc/.rutorrent-htaccess' ]] || echo "root:$(openssl passwd -apr1 "$GLOBAL_PW")" > /etc/.rutorrent-htaccess
+				[[ -f '/etc/.rutorrent-htaccess' ]] || echo "root:$(openssl passwd -apr1 -stdin <<< "$GLOBAL_PW")" > /etc/.rutorrent-htaccess
 				cat << '_EOF_' > /etc/nginx/sites-dietpi/dietpi-rutorrent.conf
 location ^~ /rutorrent {
 	auth_basic "ruTorrent login";
@@ -9842,7 +9882,7 @@ _EOF_
 			then
 				# Create random alphanumeric 30 characters password
 				local password=$(tr -dc '[:alnum:]' < /dev/random | head -c30)
-				/boot/dietpi/func/create_mysql_db koel koel "$password"
+				/boot/dietpi/func/create_mysql_db koel koel <<< "$password"
 				GCI_PASSWORD=1 G_CONFIG_INJECT 'DB_PASSWORD=' "DB_PASSWORD=$password" .env
 				unset -v password
 				G_CONFIG_INJECT 'DB_CONNECTION=' 'DB_CONNECTION=mysql' .env
@@ -11109,7 +11149,7 @@ _EOF_
 			G_EXEC chown -R gogs:gogs /etc/gogs /mnt/dietpi_userdata/gogs-repo
 
 			# Database
-			/boot/dietpi/func/create_mysql_db gogs gogs "$GLOBAL_PW"
+			/boot/dietpi/func/create_mysql_db gogs gogs <<< "$GLOBAL_PW"
 
 			# Service: https://github.com/gogs/gogs/blob/main/scripts/systemd/gogs.service
 			cat << '_EOF_' > /etc/systemd/system/gogs.service
@@ -11158,7 +11198,7 @@ _EOF_
 			G_EXEC chmod +x /mnt/dietpi_userdata/gitea/gitea
 
 			# Database
-			/boot/dietpi/func/create_mysql_db gitea gitea "$GLOBAL_PW"
+			/boot/dietpi/func/create_mysql_db gitea gitea <<< "$GLOBAL_PW"
 
 			# Service
 			cat << '_EOF_' > /etc/systemd/system/gitea.service
@@ -11208,7 +11248,7 @@ _EOF_
 			G_EXEC chmod +x /mnt/dietpi_userdata/forgejo/forgejo
 
 			# Database
-			/boot/dietpi/func/create_mysql_db forgejo forgejo "$GLOBAL_PW"
+			/boot/dietpi/func/create_mysql_db forgejo forgejo <<< "$GLOBAL_PW"
 
 			# Service
 			cat << '_EOF_' > /etc/systemd/system/forgejo.service
@@ -11262,11 +11302,15 @@ _EOF_
 			if [[ -d '/mnt/dietpi_userdata/mysql/allo' ]]
 			then
 				G_EXEC systemctl start mariadb
-				mysql -e "grant all privileges on allo.* to allo@localhost identified by '$db_password';"
+				mysql <<< "grant all privileges on allo.* to allo@localhost identified by '$db_password';"
 			else
-				/boot/dietpi/func/create_mysql_db allo allo "$db_password"
+				/boot/dietpi/func/create_mysql_db allo allo <<< "$db_password"
 				G_EXEC mysql -e 'create table allo.users(id tinyint unsigned primary key auto_increment, name tinytext not null, email tinytext not null, password varchar(60) not null, remember_token varchar(60), created_at timestamp, updated_at timestamp default current_timestamp);'
-				mysql -e "insert into allo.users(name, email, password) values ('admin', 'admin@allo.com', '$(php -r "echo password_hash('$GLOBAL_PW',PASSWORD_BCRYPT);")');"
+				# - Pass password and SQL statement via STDIN, to not show the password in the process list.
+				local hash
+				hash=$(php -r 'echo password_hash(rtrim(fgets(STDIN), "\n"), PASSWORD_BCRYPT);' <<< "$GLOBAL_PW")
+				mysql <<< "insert into allo.users(name, email, password) values ('admin', 'admin@allo.com', '$hash');"
+				unset -v hash
 			fi
 			GCI_PASSWORD=1 G_CONFIG_INJECT 'DB_PASSWORD=' "DB_PASSWORD=$db_password" allo/.env
 			unset -v db_password
@@ -12033,7 +12077,7 @@ _EOF_
 			then
 				G_DIETPI-NOTIFY 2 'MediaWiki MariaDB database found, will NOT overwrite.'
 			else
-				/boot/dietpi/func/create_mysql_db mediawiki mediawiki "$GLOBAL_PW"
+				/boot/dietpi/func/create_mysql_db mediawiki mediawiki <<< "$GLOBAL_PW"
 			fi
 
 			# Get latest version
@@ -13364,8 +13408,8 @@ _EOF_
 				G_EXEC "${paperless_manage[@]}" document_index reindex
 			fi
 			# - Creates the user only if it does not exist yet
-			G_EXEC_PRE_FUNC(){ acommand[8]="PAPERLESS_ADMIN_PASSWORD=$GLOBAL_PW"; } # Mask password in console output
-			G_EXEC setpriv --reuid='paperless' --regid='dietpi' --init-groups --reset-env -- env 'PAPERLESS_ADMIN_USER=admin' "PAPERLESS_ADMIN_PASSWORD=${GLOBAL_PW//?/X}" 'PAPERLESS_CONFIGURATION_PATH=/mnt/dietpi_userdata/paperless-ngx/paperless.conf' /opt/paperless-ngx/venv/bin/python3 /opt/paperless-ngx/src/manage.py manage_superuser
+			# - The password is passed via STDIN and environment variable, to not show it in the process list.
+			G_EXEC setpriv --reuid='paperless' --regid='dietpi' --init-groups --reset-env -- bash -c 'IFS= read -r PAPERLESS_ADMIN_PASSWORD; export PAPERLESS_ADMIN_PASSWORD PAPERLESS_ADMIN_USER=admin PAPERLESS_CONFIGURATION_PATH=/mnt/dietpi_userdata/paperless-ngx/paperless.conf; exec /opt/paperless-ngx/venv/bin/python3 /opt/paperless-ngx/src/manage.py manage_superuser' <<< "$GLOBAL_PW"
 
 			# Services: https://github.com/paperless-ngx/paperless-ngx/tree/dev/scripts
 			# - No PrivateTmp, since all services share the scratch directory /tmp/paperless.
