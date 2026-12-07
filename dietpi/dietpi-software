@@ -9066,6 +9066,21 @@ _EOF_
 			fi
 
 			# ruTorrent: Enable HTTP authentication and RPC
+			# - Login file: Readable, but not writable by the webserver
+			[[ -d '/etc/rutorrent' ]] || G_EXEC mkdir /etc/rutorrent
+			G_EXEC chown 0:www-data /etc/rutorrent
+			G_EXEC chmod 0750 /etc/rutorrent
+			# shellcheck disable=SC2016
+			if [[ ! -f '/etc/rutorrent/htpasswd' ]]
+			then
+				local hash
+				G_EXEC_DESC='Generating yescrypt hash of the global software password' G_EXEC eval 'hash=$(G_YESCRYPT <<< "$GLOBAL_PW")'
+				G_EXEC eval 'echo "root:$hash" > /etc/rutorrent/htpasswd'
+				unset -v hash
+			fi
+			G_EXEC chown 0:www-data /etc/rutorrent/htpasswd
+			G_EXEC chmod 0640 /etc/rutorrent/htpasswd
+
 			# - Apache
 			if (( ${aSOFTWARE_INSTALL_STATE[apache]} > 0 ))
 			then
@@ -9073,56 +9088,50 @@ _EOF_
 				G_EXEC a2enmod auth_basic authn_file authz_user proxy_scgi
 
 				# Enable HTTP authentication and rTorrent access via SCGI
-				[[ -f '/etc/.rutorrent-htaccess' ]] || htpasswd -ci /etc/.rutorrent-htaccess root <<< "$GLOBAL_PW"
 				cat << '_EOF_' > /etc/apache2/sites-available/dietpi-rutorrent.conf
 <Directory /var/www/rutorrent>
 	AllowOverride All
 	AuthType Basic
 	AuthName "ruTorrent login"
 	AuthBasicProvider file
-	AuthUserFile "/etc/.rutorrent-htaccess"
+	AuthUserFile "/etc/rutorrent/htpasswd"
 	Require valid-user
 </Directory>
 <Location /RPC2>
 	AuthType Basic
 	AuthName "rTorrent login"
 	AuthBasicProvider file
-	AuthUserFile "/etc/.rutorrent-htaccess"
+	AuthUserFile "/etc/rutorrent/htpasswd"
 	Require valid-user
 </Location>
-ProxyPass "/RPC2" "unix:/mnt/dietpi_userdata/downloads/.session/rpc.socket|scgi://127.0.0.1"
+ProxyPass "/RPC2" "unix:/run/rtorrent/rpc.socket|scgi://127.0.0.1"
 _EOF_
 				G_EXEC a2ensite dietpi-rutorrent
 
 			# - Lighttpd
 			elif (( ${aSOFTWARE_INSTALL_STATE[lighttpd]} > 0 ))
 			then
-				[[ -f '/etc/.rutorrent-htaccess' ]] || echo "root:rtorrent:$(echo -n "root:rtorrent:$GLOBAL_PW" | md5sum | mawk '{print $1}')" > /etc/.rutorrent-htaccess
-
-				# Pre-v7.2: Remove obsolete entries from /etc/lighttpd/lighttpd.conf
-				grep -q '^#RUTORRENT_DIETPI' /etc/lighttpd/lighttpd.conf && G_EXEC sed --follow-symlinks -i '/#RUTORRENT_DIETPI/,/#RUTORRENT_DIETPI/d' /etc/lighttpd/lighttpd.conf
-
 				cat << '_EOF_' > /etc/lighttpd/conf-available/98-dietpi-rtorrent.conf
 server.modules += ( "mod_auth", "mod_authn_file", "mod_scgi" )
-auth.backend = "htdigest"
-auth.backend.htdigest.userfile = "/etc/.rutorrent-htaccess"
+auth.backend = "htpasswd"
+auth.backend.htpasswd.userfile = "/etc/rutorrent/htpasswd"
 auth.require = ( "/rutorrent" =>
 	(
-		"method"  => "digest",
-		"realm"   => "rtorrent",
+		"method"  => "basic",
+		"realm"   => "ruTorrent login",
 		"require" => "valid-user"
 	),
 	"/RPC2" =>
 	(
-		"method"  => "digest",
-		"realm"   => "rtorrent",
+		"method"  => "basic",
+		"realm"   => "rTorrent login",
 		"require" => "valid-user"
 	)
 )
 scgi.server = ( "/RPC2" =>
 	( "rtorrent" =>
 		(
-			"socket" => "/mnt/dietpi_userdata/downloads/.session/rpc.socket",
+			"socket" => "/run/rtorrent/rpc.socket",
 			"check-local" => "disable"
 		)
 	)
@@ -9136,12 +9145,10 @@ _EOF_
 			# - Nginx
 			elif (( ${aSOFTWARE_INSTALL_STATE[nginx]} > 0 ))
 			then
-				# "openssl passwd -5" (sha256, even "-6" sha512) can be used from Buster on.
-				[[ -f '/etc/.rutorrent-htaccess' ]] || echo "root:$(openssl passwd -apr1 -stdin <<< "$GLOBAL_PW")" > /etc/.rutorrent-htaccess
 				cat << '_EOF_' > /etc/nginx/sites-dietpi/dietpi-rutorrent.conf
 location ^~ /rutorrent {
 	auth_basic "ruTorrent login";
-	auth_basic_user_file /etc/.rutorrent-htaccess;
+	auth_basic_user_file /etc/rutorrent/htpasswd;
 	location ~ ^/rutorrent/(?:conf|share)(?:/|$) { return 404; }
 	location ~ \.php(?:$|/) {
 		include snippets/fastcgi-php.conf;
@@ -9150,28 +9157,32 @@ location ^~ /rutorrent {
 }
 location ^~ /RPC2 {
 	auth_basic "rTorrent login";
-	auth_basic_user_file /etc/.rutorrent-htaccess;
+	auth_basic_user_file /etc/rutorrent/htpasswd;
 	include scgi_params;
-	scgi_pass unix:/mnt/dietpi_userdata/downloads/.session/rpc.socket;
+	scgi_pass unix:/run/rtorrent/rpc.socket;
 }
 _EOF_
 			fi
-
-			G_EXEC chmod 0400 /etc/.rutorrent-htaccess
-			G_EXEC chown www-data:www-data /etc/.rutorrent-htaccess
 
 			# ruTorrent config
 			# shellcheck disable=SC2016
 			G_CONFIG_INJECT '\$scgi_port[[:blank:]]' '	$scgi_port = 0;' /var/www/rutorrent/conf/config.php
 			# shellcheck disable=SC2016
-			G_CONFIG_INJECT '\$scgi_host[[:blank:]]' '	$scgi_host = "unix:///mnt/dietpi_userdata/downloads/.session/rpc.socket";' /var/www/rutorrent/conf/config.php
+			G_CONFIG_INJECT '\$scgi_host[[:blank:]]' '	$scgi_host = "unix:///run/rtorrent/rpc.socket";' /var/www/rutorrent/conf/config.php
 			G_CONFIG_INJECT '"curl"[[:blank:]]' '		"curl"	=> "/usr/bin/curl",' /var/www/rutorrent/conf/config.php
+
+			# User: Downloads are written with "dietpi" primary group, to be processed by media servers and Servarr applications.
+			# - The RPC socket, session dir and ruTorrent share dir are accessible by the "rtorrent" group, which the webserver user is added to, for ruTorrent and the /RPC2 endpoint.
+			getent group rtorrent > /dev/null || G_EXEC groupadd -r rtorrent
+			Create_User -g dietpi -G rtorrent -d /mnt/dietpi_userdata/rtorrent rtorrent
+			G_EXEC usermod -aG rtorrent www-data
 
 			# Session dir
 			Create_Userdata_Dirs -u rtorrent /mnt/dietpi_userdata/downloads/.session
 
-			# User
-			Create_User -g dietpi -d /mnt/dietpi_userdata/rtorrent rtorrent
+			# Runtime dir for the RPC socket: Accessible by the "rtorrent" group only, which the setgid bit passes to the socket. RuntimeDirectory= cannot be used, since systemd applies the service user's primary group to it.
+			G_EXEC eval 'echo '\''d /run/rtorrent 2750 rtorrent rtorrent'\'' > /etc/tmpfiles.d/dietpi-rtorrent.conf'
+			G_EXEC systemd-tmpfiles --create /etc/tmpfiles.d/dietpi-rtorrent.conf
 
 			# Service
 			cat << _EOF_ > /etc/systemd/system/rtorrent.service
@@ -9183,6 +9194,27 @@ After=network-online.target remote-fs.target
 [Service]
 User=rtorrent
 ExecStart=$(command -v rtorrent)
+
+# Hardening
+NoNewPrivileges=1
+CapabilityBoundingSet=
+ProtectSystem=strict
+ReadWritePaths=-/mnt -/media /run/rtorrent /var/www/rutorrent/share
+ProtectHome=1
+PrivateTmp=1
+PrivateDevices=1
+ProtectKernelTunables=1
+ProtectKernelModules=1
+ProtectKernelLogs=1
+ProtectControlGroups=1
+ProtectClock=1
+ProtectHostname=1
+RestrictSUIDSGID=1
+RestrictNamespaces=1
+RestrictRealtime=1
+LockPersonality=1
+SystemCallArchitectures=native
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
 
 [Install]
 WantedBy=multi-user.target
@@ -9197,10 +9229,9 @@ _EOF_
 			then
 				# In case dist-upgraded systems, assure that daemon mode is enabled
 				G_CONFIG_INJECT 'system.daemon.set[[:blank:]=]' 'system.daemon.set = true' /mnt/dietpi_userdata/rtorrent/.rtorrent.rc
-				# Reinstall: Assure that rpi.socket is used, else ruTorrent connection would fail
+				# Reinstall: Assure that the RPC socket is used, else ruTorrent connection would fail
 				G_EXEC sed --follow-symlinks -i '/^[[:blank:]]*network.scgi.open_port[[:blank:]=]/d' /mnt/dietpi_userdata/rtorrent/.rtorrent.rc
-				G_CONFIG_INJECT 'network.scgi.open_local[[:blank:]=]' 'network.scgi.open_local = /mnt/dietpi_userdata/downloads/.session/rpc.socket' /mnt/dietpi_userdata/rtorrent/.rtorrent.rc
-				G_CONFIG_INJECT 'execute.nothrow[[:blank:]]*=[[:blank:]]*chmod,666,/mnt/dietpi_userdata/downloads/.session/rpc.socket' 'execute.nothrow = chmod,666,/mnt/dietpi_userdata/downloads/.session/rpc.socket' /mnt/dietpi_userdata/rtorrent/.rtorrent.rc 'network.scgi.open_local[[:blank:]=]'
+				G_CONFIG_INJECT 'network.scgi.open_local[[:blank:]=]' 'network.scgi.open_local = /run/rtorrent/rpc.socket' /mnt/dietpi_userdata/rtorrent/.rtorrent.rc
 			else
 				cat << _EOF_ > /mnt/dietpi_userdata/rtorrent/.rtorrent.rc
 ### Miscellaneous settings
@@ -9224,8 +9255,7 @@ network.port_open.set = yes
 network.port_random.set = no
 network.port_range.set = 49164-49164
 # SCGI connection, e.g. for ruTorrent web UI
-network.scgi.open_local = /mnt/dietpi_userdata/downloads/.session/rpc.socket
-execute.nothrow = chmod,666,/mnt/dietpi_userdata/downloads/.session/rpc.socket
+network.scgi.open_local = /run/rtorrent/rpc.socket
 
 ### Network limits
 network.http.max_open.set = $(Optimise_BitTorrent 2)
@@ -9258,9 +9288,14 @@ _EOF_
 			fi
 
 			# Permissions
-			G_EXEC chown -R rtorrent:root /mnt/dietpi_userdata/rtorrent /mnt/dietpi_userdata/downloads/.session
+			G_EXEC chown -R rtorrent:root /mnt/dietpi_userdata/rtorrent
+			# - Session dir: Accessible by the "rtorrent" group only, which the setgid bit passes to new files
+			G_EXEC chown -R rtorrent:rtorrent /mnt/dietpi_userdata/downloads/.session
+			G_EXEC chmod 2750 /mnt/dietpi_userdata/downloads/.session
 			# - ruTorrent: https://github.com/Novik/ruTorrent/wiki/Config
-			G_EXEC chown -R www-data:root /var/www/rutorrent/share
+			#   The share dir needs to be writable by the webserver and rTorrent. ruTorrent creates user profiles with mode 0777 by default, hence restrict access to the "rtorrent" group, which the setgid bit passes to new entries.
+			G_EXEC chown -R www-data:rtorrent /var/www/rutorrent/share
+			G_EXEC chmod 2770 /var/www/rutorrent/share
 			G_EXEC chown root:root /var/www/rutorrent/share/.htaccess
 		fi
 
@@ -15475,12 +15510,10 @@ _EOF_
 			# ruTorrent
 			[[ -d '/var/www/rutorrent' ]] && G_EXEC rm -R /var/www/rutorrent
 			# - Authentication
-			[[ -f '/etc/.rutorrent-htaccess' ]] && G_EXEC rm /etc/.rutorrent-htaccess
+			[[ -d '/etc/rutorrent' ]] && G_EXEC rm -R /etc/rutorrent
+			[[ -f '/etc/tmpfiles.d/dietpi-rtorrent.conf' ]] && G_EXEC rm /etc/tmpfiles.d/dietpi-rtorrent.conf
+			[[ -d '/run/rtorrent' ]] && G_EXEC rm -R /run/rtorrent
 			# - Lighttpd
-			# Pre-v7.2: Remove from #RUTORRENT_DIETPI to #RUTORRENT_DIETPI in /etc/lighttpd/lighttpd.conf if exist
-			[[ -f '/etc/lighttpd/lighttpd.conf' ]] && grep -q '^#RUTORRENT_DIETPI' /etc/lighttpd/lighttpd.conf && G_EXEC sed --follow-symlinks -i '/#RUTORRENT_DIETPI/,/#RUTORRENT_DIETPI/d' /etc/lighttpd/lighttpd.conf
-
-			# Remove rTorrent config from Lighttpd
 			[[ -f '/etc/lighttpd/conf-enabled/98-dietpi-rtorrent.conf' ]] && G_EXEC lighty-disable-mod dietpi-rtorrent
 			[[ -f '/etc/lighttpd/conf-available/98-dietpi-rtorrent.conf' ]] && G_EXEC rm /etc/lighttpd/conf-available/98-dietpi-rtorrent.conf
 
@@ -15491,7 +15524,7 @@ _EOF_
 			[[ -f '/etc/apache2/sites-available/dietpi-rutorrent.conf' ]] && G_EXEC rm /etc/apache2/sites-available/dietpi-rutorrent.conf
 
 			# rTorrent
-			Remove_Service rtorrent 1 1 # group for pre-v6.29
+			Remove_Service rtorrent 1 1
 			G_AGP rtorrent
 			[[ -d '/mnt/dietpi_userdata/rtorrent' ]] && G_EXEC rm -R /mnt/dietpi_userdata/rtorrent
 			[[ -d '/mnt/dietpi_userdata/downloads/.session' ]] && G_EXEC rm -R /mnt/dietpi_userdata/downloads/.session

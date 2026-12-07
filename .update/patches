@@ -3241,6 +3241,65 @@ _EOF_
 			fi
 		fi
 
+		# rTorrent: Remove pre-v7.2 ruTorrent config from /etc/lighttpd/lighttpd.conf
+		if [[ -f '/etc/lighttpd/lighttpd.conf' ]] && grep -q '^#RUTORRENT_DIETPI' /etc/lighttpd/lighttpd.conf
+		then
+			G_DIETPI-NOTIFY 2 'Removing obsolete ruTorrent config from /etc/lighttpd/lighttpd.conf'
+			G_EXEC sed --follow-symlinks -i '/#RUTORRENT_DIETPI/,/#RUTORRENT_DIETPI/d' /etc/lighttpd/lighttpd.conf
+		fi
+
+		# rTorrent: Reinstall to move the RPC socket to /run/rtorrent, accessible by the new "rtorrent" group, and to apply systemd sandboxing
+		if grep -q '^[[:blank:]]*aSOFTWARE_INSTALL_STATE\[rtorrent\]=2' /boot/dietpi/.installed
+		then
+			# Remove the chmod command for the old socket, and the old socket itself, which rTorrent does not remove on stop
+			[[ -f '/mnt/dietpi_userdata/rtorrent/.rtorrent.rc' ]] && G_EXEC sed --follow-symlinks -i '\|^[[:blank:]]*execute\.nothrow[[:blank:]]*=[[:blank:]]*chmod,666,/mnt/dietpi_userdata/downloads/\.session/rpc\.socket[[:blank:]]*$|d' /mnt/dietpi_userdata/rtorrent/.rtorrent.rc
+			[[ -S '/mnt/dietpi_userdata/downloads/.session/rpc.socket' ]] && G_EXEC rm /mnt/dietpi_userdata/downloads/.session/rpc.socket
+
+			# Move the ruTorrent login file to /etc/rutorrent/htpasswd, and offer to set a new password, stored as yescrypt hash
+			if [[ -f '/etc/.rutorrent-htaccess' ]]
+			then
+				local user=$(mawk -F: '{print $1;exit}' /etc/.rutorrent-htaccess) digest=0 password=
+				[[ $user ]] || user='root'
+				# Lighttpd used HTTP Digest authentication, whose login file cannot be used for HTTP Basic authentication.
+				grep -q '^[^:]*:rtorrent:[0-9a-f]\{32\}$' /etc/.rutorrent-htaccess && digest=1
+				local text_current='The current password hash is salted MD5, which is weak against brute-force attacks. If you skip this, the current password is kept.' button_cancel='Keep'
+				(( $digest )) && text_current='The current password hash is meant for HTTP Digest authentication, which has been replaced with HTTP Basic authentication with Lighttpd, aligned with Apache and Nginx. Hence it cannot be kept. If you skip this, the global software password is applied.' button_cancel='Global'
+				if G_WHIP_DEFAULT_ITEM='yes' G_WHIP_BUTTON_OK_TEXT='Change' G_WHIP_BUTTON_CANCEL_TEXT=$button_cancel G_WHIP_YESNO "[ INFO ] ruTorrent login password
+\nThe ruTorrent and rTorrent /RPC2 login file has been moved to /etc/rutorrent/htpasswd, and passwords are now stored as stronger yescrypt hash.
+\n$text_current
+\nDo you want to set a new password for user \"$user\" now?" && G_WHIP_PASSWORD "Please enter the new ruTorrent login password for user \"$user\":"
+				then
+					# shellcheck disable=SC2154
+					password=$result
+					unset -v result
+				elif (( $digest ))
+				then
+					[[ -f '/var/lib/dietpi/dietpi-software/.GLOBAL_PW.bin' ]] && password=$(openssl enc -d -a -md sha256 -aes-256-cbc -iter 10000 -salt -pass pass:'DietPiRocks!' -in /var/lib/dietpi/dietpi-software/.GLOBAL_PW.bin)
+					[[ $password ]] || password='dietpi'
+				fi
+				[[ -d '/etc/rutorrent' ]] || G_EXEC mkdir /etc/rutorrent
+				G_EXEC chown 0:www-data /etc/rutorrent
+				G_EXEC chmod 0750 /etc/rutorrent
+				# shellcheck disable=SC2016
+				if [[ $password ]]
+				then
+					local hash
+					G_EXEC_DESC='Generating yescrypt hash of the ruTorrent login password' G_EXEC eval 'hash=$(G_YESCRYPT <<< "$password")'
+					G_EXEC eval 'echo "$user:$hash" > /etc/rutorrent/htpasswd'
+					G_EXEC rm /etc/.rutorrent-htaccess
+					unset -v hash
+				else
+					G_EXEC mv /etc/.rutorrent-htaccess /etc/rutorrent/htpasswd
+				fi
+				unset -v password
+				G_EXEC chown 0:www-data /etc/rutorrent/htpasswd
+				G_EXEC chmod 0640 /etc/rutorrent/htpasswd
+			fi
+
+			G_DIETPI-NOTIFY 2 'Scheduling rTorrent reinstall to move the RPC socket to /run/rtorrent and apply systemd sandboxing'
+			G_EXEC eval 'echo rtorrent >> /var/lib/dietpi/dietpi-update_reinstalls'
+		fi
+
 		# Node-RED: Offer to password protect the editor and admin API, if not done yet, aligned with fresh installs
 		if [[ -f '/mnt/dietpi_userdata/node-red/node_modules/.bin/node-red-admin' ]] && grep -q '^[[:blank:]]*aSOFTWARE_INSTALL_STATE\[nodered\]=2' /boot/dietpi/.installed && ! grep -Eqs '^[[:blank:]]*["'\'']?adminAuth["'\'']?[[:blank:]]*:' /mnt/dietpi_userdata/node-red/settings.js
 		then
