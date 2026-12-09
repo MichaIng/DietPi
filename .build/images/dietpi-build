@@ -9,11 +9,9 @@ if [[ -f '/boot/dietpi/func/dietpi-globals' ]]
 then
 	. /boot/dietpi/func/dietpi-globals
 else
-	curl -sSf "https://raw.githubusercontent.com/${G_GITOWNER:=MichaIng}/DietPi/${G_GITBRANCH:=master}/dietpi/func/dietpi-globals" -o /tmp/dietpi-globals || { echo 'Failed to download DietPi-Globals, aborting ...'; exit 1; }
-	# shellcheck disable=SC1091
-	. /tmp/dietpi-globals
-	G_EXEC rm /tmp/dietpi-globals
-	export G_GITOWNER G_GITBRANCH G_HW_ARCH_NAME=$(uname -m)
+	# shellcheck disable=SC1090
+	. <(curl -sSf "https://raw.githubusercontent.com/${G_GITOWNER:-MichaIng}/DietPi/${G_GITBRANCH:-master}/dietpi/func/dietpi-globals") || { echo 'Failed to download DietPi-Globals, aborting ...'; exit 1; }
+	export G_GITOWNER G_GITBRANCH G_HW_ARCH_NAME=$(uname -m) G_HW_MODEL=20
 	read -r debian_version < /etc/debian_version
 	case $debian_version in
 		'12.'*|'bookworm/sid') G_DISTRO=7;;
