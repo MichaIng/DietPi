@@ -4887,6 +4887,8 @@ _EOF_
 				GCI_PASSWORD=1 G_CONFIG_INJECT 'adminAccountBase64MD5=' "adminAccountBase64MD5=MD5:$hash" /etc/yacy/DATA/SETTINGS/yacy.conf
 				unset -v user realm hash
 			fi
+			# - YaCy replaces its settings files with new ones on every change, hence restrict access via the directory: YaCy runs as root.
+			G_EXEC chmod 0700 /etc/yacy/DATA/SETTINGS
 
 			G_DIETPI-NOTIFY 2 'Limiting journal log level to WARNING'
 			G_CONFIG_INJECT 'net.yacy.kelondro.logging.ConsoleOutErrHandler.level[[:blank:]=]' 'net.yacy.kelondro.logging.ConsoleOutErrHandler.level = WARNING' /etc/yacy/DATA/LOG/yacy.logging
@@ -6005,6 +6007,7 @@ _EOF_"
 				# Default configs
 				dps_index=$software_id Download_Install 'deluge.conf' /mnt/dietpi_userdata/deluge/.config/deluge/core.conf
 				dps_index=$software_id Download_Install 'deluge_web.conf' /mnt/dietpi_userdata/deluge/.config/deluge/web.conf
+				G_EXEC chmod 0600 /mnt/dietpi_userdata/deluge/.config/deluge/web.conf
 				dps_index=$software_id Download_Install 'hostlist.conf' /mnt/dietpi_userdata/deluge/.config/deluge/hostlist.conf
 
 				# Apply optimised settings
@@ -6119,16 +6122,17 @@ _EOF_
 				# - Pass SQL statement via STDIN, to not show the password in the process list. Backslashes and single quotes need to be escaped.
 				local password=${GLOBAL_PW//\\/\\\\}; password=${password//\'/\\\'}
 				mysql <<< "grant all privileges on ompd.* to ompd@localhost identified by '$password';"
-				unset -v password
 				G_EXEC systemctl stop mariadb
 
+				# Config file: Readable by the webserver user only. The password is escaped the same way for the single-quoted PHP string.
+				G_EXEC install -o www-data -g www-data -m 0600 /dev/null /var/www/ompd/include/config.local.inc.php
 				cat << _EOF_ > /var/www/ompd/include/config.local.inc.php
 <?php
 # Database
 \$cfg['mysqli_host']                 = '127.0.0.1';
 \$cfg['mysqli_db']                   = 'ompd';
 \$cfg['mysqli_user']                 = 'ompd';
-\$cfg['mysqli_password']             = '$GLOBAL_PW';
+\$cfg['mysqli_password']             = '$password';
 \$cfg['mysqli_port']                 = '';
 \$cfg['mysqli_socket']               = '/run/mysqld/mysqld.sock';
 \$cfg['mysqli_auto_create_db']       = true;
@@ -6136,6 +6140,7 @@ _EOF_
 \$cfg['media_dir']                   = '/mnt/dietpi_userdata/Music/';
 ?>
 _EOF_
+				unset -v password
 			fi
 
 			# Webserver configs
@@ -7165,7 +7170,10 @@ _EOF_
 
 				# Pre-create config file to turn on dashboard
 				token=$(openssl rand -hex 15)
-				[[ -f '/etc/frp/frps.toml' ]] || cat << _EOF_ > /etc/frp/frps.toml
+				if [[ ! -f '/etc/frp/frps.toml' ]]
+				then
+					G_EXEC install -g frp -m 0640 /dev/null /etc/frp/frps.toml
+					cat << _EOF_ > /etc/frp/frps.toml
 bindAddr = "0.0.0.0"
 bindPort = 7000
 
@@ -7177,8 +7185,7 @@ webServer.password = "$GLOBAL_PW"
 auth.method = "token"
 auth.token = "$token"
 _EOF_
-				G_EXEC chmod 0640 /etc/frp/frps.toml
-				G_EXEC chown root:frp /etc/frp/frps.toml
+				fi
 				aENABLE_SERVICES+=('frps')
 			fi
 
@@ -7235,6 +7242,7 @@ _EOF_
 						token=$G_WHIP_RETURNED_VALUE
 					fi
 
+					G_EXEC install -g frp -m 0660 /dev/null /etc/frp/frpc.toml
 					cat << _EOF_ > /etc/frp/frpc.toml
 serverAddr = "$server_addr"
 serverPort = $server_port
@@ -7248,9 +7256,6 @@ auth.method = "token"
 auth.token = "$token"
 _EOF_
 				fi
-
-				G_EXEC chmod 0660 /etc/frp/frpc.toml
-				G_EXEC chown root:frp /etc/frp/frpc.toml
 				aENABLE_SERVICES+=('frpc')
 			fi
 
@@ -9312,7 +9317,10 @@ _EOF_
 
 			# Config
 			Create_Userdata_Dirs -u aria2 /mnt/dietpi_userdata/aria2
-			[[ -f '/mnt/dietpi_userdata/aria2/aria2.conf' ]] || cat << _EOF_ > /mnt/dietpi_userdata/aria2/aria2.conf || exit 1
+			if [[ ! -f '/mnt/dietpi_userdata/aria2/aria2.conf' ]]
+			then
+				G_EXEC install -o aria2 -m 0600 /dev/null /mnt/dietpi_userdata/aria2/aria2.conf
+				cat << _EOF_ > /mnt/dietpi_userdata/aria2/aria2.conf || exit 1
 # DietPi default aria2c options served as aria2.conf file via --conf-path
 # https://aria2.github.io/manual/en/html/aria2c.html#options
 
@@ -9364,13 +9372,14 @@ check-integrity=true
 seed-ratio=0.1
 seed-time=0
 _EOF_
+			fi
+
 			# Pre-create input file
 			local fp_input=$(sed -n '/^[[:blank:]]*input-file=/{s/^[^=]*=//p;q}' /mnt/dietpi_userdata/aria2/aria2.conf)
 			[[ ${fp_input//\"} && ! -f $fp_input ]] && > "$fp_input"
 
 			# Permissions
 			G_EXEC chown -R aria2:0 /mnt/dietpi_userdata/aria2 "$fp_input"
-			G_EXEC chmod 0600 /mnt/dietpi_userdata/aria2/aria2.conf
 			unset -v fp_input
 
 			# Service
@@ -12055,6 +12064,7 @@ _EOF_
 			fi
 			G_CONFIG_INJECT 'enable-rcon=' 'enable-rcon=true' /mnt/dietpi_userdata/papermc/server.properties
 			GCI_PASSWORD=1 G_CONFIG_INJECT 'rcon.password=' "rcon.password=$GLOBAL_PW" /mnt/dietpi_userdata/papermc/server.properties
+			G_EXEC chmod 0600 /mnt/dietpi_userdata/papermc/server.properties
 
 			else
 				aSOFTWARE_INSTALL_STATE[$software_id]=0
