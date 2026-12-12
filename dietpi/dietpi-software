@@ -1849,6 +1849,12 @@ Names are accepted as well, e.g. "Node-RED". Legacy numeric IDs are still suppor
 		# - RISC-V: https://github.com/Level/classic-level/issues/93
 		aSOFTWARE_AVAIL_G_HW_ARCH[$software_id,11]=0
 		#------------------
+		software_id='zigbee2mqtt'
+		aSOFTWARE_NAME[$software_id]='Zigbee2MQTT'
+		aSOFTWARE_DESC[$software_id]='Zigbee to MQTT bridge, get rid of your proprietary Zigbee bridges'
+		aSOFTWARE_CATX[$software_id]=17
+		aSOFTWARE_DOCS[$software_id]='https://dietpi.com/docs/software/home_automation/#zigbee2mqtt'
+		aSOFTWARE_DEPS[$software_id]='nodejs'
 
 		# Printing
 		#--------------------------------------------------------------------------------
@@ -7381,16 +7387,16 @@ _EOF_
 
 			Remove_SysV mosquitto
 
-			# Password file
+			# Password file: The broker reads it as "mosquitto" user, and warns if it is owned by another user or group, or accessible by others, as future versions will refuse to load it then.
+			# - mosquitto_passwd, when run as root, warns that owner and group are not root, as it compares them with the user it runs as. These warnings can be ignored.
 			if [[ ! -f '/etc/mosquitto/passwd' ]]
 			then
-				G_EXEC umask 0037 # relevant for passwd mode until v2.0.18
+				G_EXEC umask 0077 # relevant for passwd mode until v2.0.18
 				# - Pass password via STDIN with confirmation, to not show it in the process list.
 				G_EXEC mosquitto_passwd -c /etc/mosquitto/passwd mosquitto <<< "$GLOBAL_PW
 $GLOBAL_PW"
-				G_EXEC chown root:mosquitto /etc/mosquitto/passwd
-				G_EXEC chmod 0640 /etc/mosquitto/passwd # from v2.0.18 on, 0600 is the default mode, hence the "mosquitto" user has no read access
 				G_EXEC umask 0022
+				G_EXEC chown mosquitto:mosquitto /etc/mosquitto/passwd
 			fi
 
 			# Config: /etc/mosquitto/conf.d exists, but doubled settings do not override each other and lead to a startup failure instead, which breaks the purpose we want to use it for.
@@ -12276,6 +12282,129 @@ WantedBy=multi-user.target
 _EOF_
 		fi
 
+		if To_Install zigbee2mqtt zigbee2mqtt
+		then
+			# RISC-V: Build deps for the serialport module, which does not ship a prebuilt binary for this architecture
+			(( $G_HW_ARCH == 11 )) && G_AGI python3 make g++
+
+			# User: needed before the install, which is done as service user
+			Create_User -G dialout -d /mnt/dietpi_userdata/zigbee2mqtt zigbee2mqtt
+
+			# Install the npm package into a temporary directory as service user, to not run install scripts as root, and to preserve the existing instance until the install succeeded.
+			# - Optional dependencies are skipped: "unix-dgram" is required for systemd notifications only, which cannot be used, since systemd would wait for them until the onboarding has been completed.
+			# - Install scripts are allowed for the serialport module only, which uses a prebuilt binary, or compiles it on RISC-V.
+			# - A temporary home directory is used for the npm cache and node-gyp.
+			G_EXEC mkdir -p zigbee2mqtt/{app,home}
+			G_EXEC eval 'echo '\''allow-scripts=@serialport/bindings-cpp'\'' > zigbee2mqtt/app/.npmrc'
+			G_EXEC chown -R zigbee2mqtt: zigbee2mqtt
+			G_EXEC_OUTPUT=1 G_EXEC setpriv --re{u,g}id='zigbee2mqtt' --clear-groups --reset-env -- env HOME="$PWD/zigbee2mqtt/home" npm i --prefix zigbee2mqtt/app --cache zigbee2mqtt/home/.npm --omit dev --omit optional --no-save --no-audit --no-fund 'zigbee2mqtt@latest'
+			G_EXEC chown -R 0:0 zigbee2mqtt/app
+			[[ -d '/opt/zigbee2mqtt' ]] && G_EXEC rm -R /opt/zigbee2mqtt
+			G_EXEC mv zigbee2mqtt/app /opt/zigbee2mqtt
+			G_EXEC rm -R zigbee2mqtt
+
+			# Data dir: It contains the Zigbee network key and MQTT credentials, hence access is restricted to the service user.
+			Create_Userdata_Dirs -o zigbee2mqtt -g zigbee2mqtt -m 0700 /mnt/dietpi_userdata/zigbee2mqtt
+			G_EXEC chown -R zigbee2mqtt:zigbee2mqtt /mnt/dietpi_userdata/zigbee2mqtt
+
+			# Config: On fresh installs, enable the onboarding page, which allows to select the Zigbee adapter and review all settings in the browser, at the same port as the web interface.
+			# - The onboarding page shows all settings without authentication, including the MQTT password. Hence the global software password is not used for MQTT, nor as web interface auth token, which can be set on the onboarding page.
+			# - If Mosquitto is installed, a dedicated MQTT user with a random password is added for Zigbee2MQTT.
+			# - If Home Assistant, Domoticz or openHAB is installed, enable Home Assistant MQTT discovery, which all of them support.
+			if [[ ! -f '/mnt/dietpi_userdata/zigbee2mqtt/configuration.yaml' ]]
+			then
+				local mqtt_auth='' homeassistant=false
+				if (( ${aSOFTWARE_INSTALL_STATE[mosquitto]} > 0 )) && [[ -f '/etc/mosquitto/passwd' ]]
+				then
+					local password=$(openssl rand -hex 32)
+					# Pass password via STDIN with confirmation, to not show it in the process list.
+					G_EXEC_DESC='Adding Mosquitto user "zigbee2mqtt"' G_EXEC mosquitto_passwd /etc/mosquitto/passwd zigbee2mqtt <<< "$password
+$password"
+					systemctl -q is-active mosquitto && G_EXEC systemctl reload mosquitto
+					mqtt_auth="
+  user: zigbee2mqtt
+  password: '$password'"
+					unset -v password
+				fi
+				(( ${aSOFTWARE_INSTALL_STATE[homeassistant]} > 0 || ${aSOFTWARE_INSTALL_STATE[domoticz]} > 0 || ${aSOFTWARE_INSTALL_STATE[openhab]} > 0 )) && homeassistant=true
+				# Use the current config version, to skip migrations of old settings
+				local version=$(sed -n '/^version:/{s/^version:[[:blank:]]*//p;q}' /opt/zigbee2mqtt/node_modules/zigbee2mqtt/data/configuration.example.yaml)
+				G_EXEC install -o zigbee2mqtt -g zigbee2mqtt -m 0600 /dev/stdin /mnt/dietpi_userdata/zigbee2mqtt/configuration.yaml << _EOF_
+version: ${version:-5}
+onboarding: true
+mqtt:
+  base_topic: zigbee2mqtt
+  server: mqtt://127.0.0.1:1883$mqtt_auth
+serial: {}
+frontend:
+  enabled: true
+  port: 8092
+homeassistant:
+  enabled: $homeassistant
+advanced:
+  log_level: info
+  log_output:
+    - console
+  channel: 11
+  network_key: GENERATE
+  pan_id: GENERATE
+  ext_pan_id: GENERATE
+  enable_external_js: false
+_EOF_
+				unset -v mqtt_auth
+			fi
+
+			# Service
+			# - Type=notify is not used, since systemd would wait for the onboarding to be completed.
+			# - On failures, it is restarted, e.g. if the adapter got disconnected or is temporarily unavailable, and to serve the onboarding page again, if the start with the submitted settings failed.
+			# - The onboarding page does not redirect to the web interface, since the URL would point to localhost.
+			# - Device access is required for the adapter, hence PrivateDevices and ProtectClock, which implies a device allow list, are not used.
+			cat << '_EOF_' > /etc/systemd/system/zigbee2mqtt.service || exit 1
+[Unit]
+Description=Zigbee2MQTT (DietPi)
+Documentation=https://www.zigbee2mqtt.io/
+Wants=network-online.target
+After=network-online.target mosquitto.service
+StartLimitIntervalSec=60
+StartLimitBurst=3
+
+[Service]
+SyslogIdentifier=Zigbee2MQTT
+User=zigbee2mqtt
+UMask=0077
+WorkingDirectory=/mnt/dietpi_userdata/zigbee2mqtt
+Environment=NODE_ENV=production
+Environment=ZIGBEE2MQTT_DATA=/mnt/dietpi_userdata/zigbee2mqtt
+Environment=Z2M_ONBOARD_URL=http://0.0.0.0:8092
+Environment=Z2M_ONBOARD_NO_REDIRECT=1
+ExecStart=/usr/local/bin/node /opt/zigbee2mqtt/node_modules/zigbee2mqtt/index.js
+Restart=on-failure
+RestartSec=5
+
+# Hardening
+NoNewPrivileges=1
+CapabilityBoundingSet=
+ProtectSystem=strict
+ReadWritePaths=-/mnt/dietpi_userdata/zigbee2mqtt
+ProtectHome=1
+PrivateTmp=1
+ProtectKernelTunables=1
+ProtectKernelModules=1
+ProtectKernelLogs=1
+ProtectControlGroups=1
+ProtectHostname=1
+RestrictSUIDSGID=1
+RestrictNamespaces=1
+RestrictRealtime=1
+LockPersonality=1
+SystemCallArchitectures=native
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+
+[Install]
+WantedBy=multi-user.target
+_EOF_
+		fi
+
 		if To_Install homer
 		then
 			# Download the latest release
@@ -16403,6 +16532,23 @@ _EOF_
 			G_WHIP_BUTTON_CANCEL_TEXT='Skip' G_WHIP_YESNO "Shall all ${aSOFTWARE_NAME[$software_id]} data at /mnt/dietpi_userdata/solidping be removed as well?" && G_EXEC rm -Rf /mnt/dietpi_userdata/solidping
 		fi
 
+		if To_Uninstall zigbee2mqtt
+		then
+			Remove_Service zigbee2mqtt 1 1
+			G_EXEC rm -Rf /opt/zigbee2mqtt
+			if [[ -d '/mnt/dietpi_userdata/zigbee2mqtt' ]] && G_WHIP_BUTTON_CANCEL_TEXT='Skip' G_WHIP_YESNO "Shall all ${aSOFTWARE_NAME[$software_id]} data at /mnt/dietpi_userdata/zigbee2mqtt be removed as well? This includes the config with the Zigbee network key, and the database of paired devices. Without these, all devices need to be paired again."
+			then
+				G_EXEC rm -R /mnt/dietpi_userdata/zigbee2mqtt
+
+				# Remove the dedicated Mosquitto user, whose password was stored in the removed config
+				if [[ -f '/etc/mosquitto/passwd' ]] && grep -q '^zigbee2mqtt:' /etc/mosquitto/passwd
+				then
+					G_EXEC mosquitto_passwd -D /etc/mosquitto/passwd zigbee2mqtt
+					systemctl -q is-active mosquitto && G_EXEC systemctl reload mosquitto
+				fi
+			fi
+		fi
+
 		G_DIETPI-NOTIFY 3 "$G_PROGRAM_NAME" 'Finalising uninstall'
 
 		# If the only desktop was uninstalled and dietpi-autostart desktop login is selected, show menu to switch autostart option
@@ -17233,6 +17379,14 @@ We allow it to take up to 30 minutes, it's process can be followed, please be pa
 \nOnce completed, select "Apply Save Changes", then exit DietPi-Config to resume setup.'
 				/boot/dietpi/dietpi-network
 			fi
+		fi
+
+		# Zigbee2MQTT: Offer to install Mosquitto as local MQTT broker, which is then configured automatically
+		if (( ${aSOFTWARE_INSTALL_STATE[zigbee2mqtt]} == 1 && ${aSOFTWARE_INSTALL_STATE[mosquitto]} == 0 ))
+		then
+			G_WHIP_DEFAULT_ITEM='yes' G_WHIP_BUTTON_CANCEL_TEXT='Skip' G_WHIP_YESNO 'Zigbee2MQTT requires an MQTT broker. Would you like to install Mosquitto as local MQTT broker?
+\nZigbee2MQTT will then be configured to use it automatically, with a dedicated MQTT user.
+\nAfter the install, the Zigbee2MQTT onboarding page at port 8092 allows to select your Zigbee adapter and review all settings. To use another MQTT broker, select "Skip" here, and enter its address and credentials on the onboarding page.' && aSOFTWARE_INSTALL_STATE[mosquitto]=1
 		fi
 
 		# WiFi Hotspot Criteria
