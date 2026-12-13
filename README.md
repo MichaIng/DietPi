@@ -343,6 +343,7 @@ Links to hardware and software manufacturers, sources and build instructions use
 - [Tvheadend](https://github.com/tvheadend/tvheadend)
 - [NextExplorer](https://github.com/cerede2000/NextExplorer)
 - [SearXNG](https://github.com/searxng/searxng)
+- [Zigbee2MQTT](https://github.com/Koenkk/zigbee2mqtt)
 
 ---
 

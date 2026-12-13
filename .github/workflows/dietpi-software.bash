@@ -301,6 +301,7 @@ Process_Software()
 			'ytdlp') aCOMMANDS[$i]='yt-dlp --version';;
 			'yuvomi') aSERVICES[$i]='yuvomi' aTCP[$i]='3004'; (( $emulation )) && aDELAY[$i]=60;;
 			'zerotier') aSERVICES[$i]='zerotier-one' aTCP[$i]='9993';;
+			'zigbee2mqtt') aSERVICES[$i]='zigbee2mqtt' aTCP[$i]='8092' aCOMMANDS[$i]='curl -sSf '\''http://127.0.0.1:8092/data'\'' | grep -o '\''"page":"form"'\'; (( $emulation )) && aDELAY[$i]=30;; # Without adapter, the onboarding page is served
 			# Software titles without further tests
 			# - Software which requires interactive input
 			'microblogpub') :;; # aSERVICES[i]='microblog-pub' aTCP[i]='8007' Service enters a CPU-intense internal error loop until it has been configured interactively via "microblog-pub configure", hence it is not enabled and started anymore after install but instead as part of "microblog-pub configure"
@@ -329,7 +330,7 @@ do
 		'alloguifull') Process_Software squeezelite shairportsync netdata mariadb php sambaserver roonbridge naadaemon mpd ompd avahidaemon allogui gmediarender webserver;;
 		'nextcloud'|'nextcloudtalk') Process_Software mariadb php redis webserver;;
 		'javajdk'|'ubooquity'|'yacy'|'nukkit'|'komga'|'papermc'|'openhab') Process_Software javajre;;
-		'nodered'|'uptimekuma'|'scrypted'|'yuvomi') Process_Software nodejs;;
+		'nodered'|'uptimekuma'|'scrypted'|'yuvomi'|'zigbee2mqtt') Process_Software nodejs;;
 		'mineos'|'blynkserver') Process_Software nodejs javajre;;
 		'ympd'|'mympd'|'cava') Process_Software mpd;;
 		'ompd') Process_Software mariadb php mpd webserver;;
