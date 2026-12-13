@@ -24,6 +24,7 @@
 	# - HW_MODEL=0				(must match one of the supported IDs below)
 	# - WIFI_REQUIRED=0			[01]
 	# - GUEST_NETWORK_REQUIRED=0		[01] (containers only: install Dropbear, ifupdown + DHCP client and configure Ethernet, for containers with their own network stack, e.g. Proxmox LXC)
+	# - EXTRA_PACKAGES='nftables'		(optional, space-separated list of additional DEB packages to install and keep, e.g. to pre-configure a firewall before network is brought up on first boot)
 	# - DISTRO_TARGET='auto'		[789]|auto (Bookworm: 7, Trixie: 8, Forky: 9, 'auto' keeps the current Debian version, unless it is EOL)
 	# - TEST_KERNEL=1			Install test kernel from https://dietpi.com/downloads/binaries/testing/
 	# - TEST_UBOOT=1			Install test U-Boot from https://dietpi.com/downloads/binaries/testing/
@@ -31,7 +32,7 @@
 	#------------------------------------------------------------------------------------------------
 
 	# Core globals
-	G_PROGRAM_NAME='DietPi-Installer'
+	G_PROGRAM_NAME='dietpi-installer'
 
 	# Input variables
 	[[ $TEST_KERNEL == 1 ]] || TEST_KERNEL=0
@@ -42,7 +43,7 @@
 	# Critical checks and requirements to run this script
 	#------------------------------------------------------------------------------------------------
 	# Exit path for non-root executions
-	if (( $UID ))
+	if (( $EUID ))
 	then
 		echo -e '[FAILED] Root privileges required, please run this script with "sudo"\nIn case install the "sudo" package with root privileges:\n\t# apt install sudo\n'
 		exit 1
@@ -161,7 +162,7 @@ _EOF_
 	fi
 
 	# Assure no obsolete .hw_model is loaded
-	[[ -f '/boot/dietpi/.hw_model' ]] && rm -f /boot/dietpi/.hw_model
+	[[ -f '/boot/dietpi/.hw_model' ]] && rm /boot/dietpi/.hw_model
 
 	# Load
 	# shellcheck source-path=dietpi/func source-path=/boot/dietpi/func
@@ -173,7 +174,7 @@ _EOF_
 	rm dietpi-globals
 
 	# Reset G_PROGRAM_NAME, which was set to empty string by sourcing dietpi-globals
-	readonly G_PROGRAM_NAME='DietPi-Installer'
+	readonly G_PROGRAM_NAME='dietpi-installer'
 	G_INIT
 
 	# Apply Git info
@@ -243,7 +244,7 @@ _EOF_
 		readonly G_NOTIFY_3_MODE='Step'
 		G_DIETPI-NOTIFY 3 "$G_PROGRAM_NAME" "[$SETUP_STEP] Detecting existing DietPi system"; ((SETUP_STEP++))
 		#------------------------------------------------------------------------------------------------
-		if [[ -d '/DietPi' || -d '/boot/dietpi' ]]
+		if [[ -d '/boot/dietpi' ]]
 		then
 			G_DIETPI-NOTIFY 2 'DietPi system found, uninstalling old instance...'
 
@@ -258,13 +259,9 @@ _EOF_
 			done
 
 			# Delete any previous existing data
-			# - Pre-v6.29: /DietPi mount point
-			findmnt /DietPi > /dev/null && G_EXEC umount -R /DietPi
-			[[ -d '/DietPi' ]] && rm -R /DietPi
+			# - Pre-v10.4: /var/tmp/dietpi, actually auto-cleaned by systemd-tmpfiles after 30 days without access
 			G_EXEC rm -Rf /{boot,mnt,etc,var/lib,var/tmp,run}/*dietpi*
-			G_EXEC rm -f /etc{,/cron.*,/{bashrc,profile,sysctl,network/if-up,udev/rules}.d}/{,.}*dietpi*
-		else
-			G_DIETPI-NOTIFY 2 'No DietPi system found, skipping old instance uninstall...'
+			G_EXEC rm -f /etc{,/cron.*,/{bashrc,profile,sysctl,network/if-up,udev/rules,apt/apt.conf}.d}/{,.}*dietpi*
 		fi
 
 		#------------------------------------------------------------------------------------------------
@@ -525,7 +522,7 @@ _EOF_
 				G_WHIP_BUTTON_OK_TEXT='Continue'
 				G_WHIP_BUTTON_CANCEL_TEXT='Exit'
 				if ! G_WHIP_YESNO '[WARNING] The boot drive does not contain a partition table!
-\nWithout a partition table, the bootloader cannot be flashed, which can leave this system unbootable. It is however expected with some VPS providers, like Linode, which use external bootloaders. If this is the case, hit "Continue" to run the DietPi-Installer regardless.'
+\nWithout a partition table, the bootloader cannot be flashed, which can leave this system unbootable. It is however expected with some VPS providers, like Linode, which use external bootloaders. If this is the case, hit "Continue" to run the dietpi-installer regardless.'
 				then
 					if (( $G_INTERACTIVE ))
 					then
@@ -634,12 +631,12 @@ _EOF_
 		G_DIETPI-NOTIFY 3 "$G_PROGRAM_NAME" "[$SETUP_STEP] Downloading and installing DietPi source code"; ((SETUP_STEP++))
 		#------------------------------------------------------------------------------------------------
 
-		G_EXEC_DESC='Downloading source code' G_EXEC curl -sSfLO "https://github.com/$G_GITOWNER/DietPi/archive/$G_GITBRANCH.tar.gz"
+		G_EXEC_DESC='Downloading source archive' G_EXEC curl -sSfLO "https://github.com/$G_GITOWNER/DietPi/archive/$G_GITBRANCH.tar.gz"
 		local dir="DietPi-${G_GITBRANCH//\//-}" # GitHub translates forward slashes into dashes
-		[[ -d $dir ]] && G_EXEC_DESC='Removing old source code' G_EXEC rm -R "$dir"
-		G_EXEC_DESC='Unpacking source code' G_EXEC tar xf "${G_GITBRANCH##*/}.tar.gz" # Support for Git branch names with forward slashes
-		G_EXEC_DESC='Removing unused files' G_EXEC rm -f "${G_GITBRANCH##*/}.tar.gz" "$dir/"{pre-patch_file,patch_file,server_version-6}
-		G_EXEC_DESC='Hardening update archive mode' G_EXEC chmod -R g-w "$dir"
+		[[ -d $dir ]] && G_EXEC_DESC='Removing old source tree' G_EXEC rm -R "$dir"
+		G_EXEC_DESC='Unpacking source archive' G_EXEC tar xf "${G_GITBRANCH##*/}.tar.gz" # Support for Git branch names with forward slashes
+		G_EXEC_DESC='Removing source archive' G_EXEC rm "${G_GITBRANCH##*/}.tar.gz"
+		G_EXEC_DESC='Hardening source archive mode' G_EXEC chmod -R g-w "$dir"
 
 		G_DIETPI-NOTIFY 2 'Moving kernel and boot configuration to /boot'
 		[[ -d '/boot' ]] || G_EXEC mkdir /boot
@@ -1365,7 +1362,10 @@ fi' /boot/boot.cmd
 			[[ -f '/boot/boot.cmd' ]] && G_EXEC mkimage -C none -A "$arch" -T script -d /boot/boot.cmd /boot/boot.scr
 
 			# Flash U-Boot
-			/boot/dietpi/func/dietpi-set_hardware flash-u-boot-mmc "$BOOT_DEVICE"
+			# - Skip the partition overlap check on dietpi-build, which creates the partition table with a known safe offset
+			local uboot_force=()
+			[[ $IMAGE_CREATOR$PREIMAGE_INFO == 00 ]] && uboot_force=('--force')
+			/boot/dietpi/func/dietpi-set_hardware flash-u-boot-mmc "$BOOT_DEVICE" "${uboot_force[@]}"
 
 			# Radxa Zero: Enable USB OTG OOTB: https://github.com/MichaIng/DietPi/issues/5931
 			if (( $G_HW_MODEL == 74 ))
@@ -1674,6 +1674,22 @@ _EOF_
 			fi
 		fi
 
+		# Additional packages requested by the user
+		if [[ $EXTRA_PACKAGES ]]
+		then
+			local aextra=()
+			read -ra aextra <<< "$EXTRA_PACKAGES"
+			for i in "${aextra[@]}"
+			do
+				[[ $i =~ ^[a-z0-9][a-z0-9.+-]+(:[a-z0-9]+)?$ ]] && continue
+				G_DIETPI-NOTIFY 1 "Invalid package name in EXTRA_PACKAGES: \"$i\". Aborting...\n"
+				exit 1
+			done
+			G_DIETPI-NOTIFY 2 "Adding extra packages: ${aextra[*]}"
+			aPACKAGES_REQUIRED_INSTALL+=("${aextra[@]}")
+			unset -v aextra
+		fi
+
 		G_DIETPI-NOTIFY 2 'Generating list of minimal packages, required for DietPi installation'
 
 		local apackages=()
@@ -1894,7 +1910,7 @@ _EOF_
 		[[ -f '/etc/rc.local' ]] && G_EXEC rm /etc/rc.local # https://github.com/RPi-Distro/pi-gen/blob/master/stage2/01-sys-tweaks/files/rc.local
 		[[ -d '/etc/systemd/system/rc-local.service.d' ]] && G_EXEC rm -R /etc/systemd/system/rc-local.service.d # Raspberry Pi OS
 		[[ -d '/etc/systemd/system/rc.local.service.d' ]] && G_EXEC rm -R /etc/systemd/system/rc.local.service.d
-		#	Below required if DietPi-Installer is executed from chroot/container, so RPi firstrun scripts are not executed
+		#	Below required if dietpi-installer is executed from chroot/container, so RPi firstrun scripts are not executed
 		[[ -f '/etc/init.d/resize2fs_once' ]] && G_EXEC rm /etc/init.d/resize2fs_once # https://github.com/RPi-Distro/pi-gen/blob/master/stage2/01-sys-tweaks/files/resize2fs_once
 		# - Remove all autologin configs for all TTYs: https://github.com/MichaIng/DietPi/issues/3570#issuecomment-648988475, https://github.com/MichaIng/DietPi/issues/3628#issuecomment-653693758
 		G_EXEC rm -f /etc/systemd/system/*getty@*.service.d/*autologin*.conf
@@ -1944,10 +1960,9 @@ _EOF_
 		#-----------------------------------------------------------------------------------
 		# Dirs
 		G_DIETPI-NOTIFY 2 'Generating DietPi directories'
-		G_EXEC mkdir -p /var/lib/dietpi/{postboot.d,dietpi-software/installed,logs/dietpi-ramlog_store}
-		G_EXEC mkdir -p /mnt/{dietpi_userdata,samba,nfs_client}
-		G_EXEC chgrp -R dietpi /mnt/{dietpi_userdata,samba,nfs_client}
-		G_EXEC find /mnt/{dietpi_userdata,samba,nfs_client} -type d -exec chmod 0775 {} +
+		G_EXEC mkdir -p /var/lib/dietpi/{postboot.d,logs}
+		# - User data: Writable for the "dietpi" group, to share media and downloads across software. With sticky bit, entries can only be renamed or removed by their owner.
+		G_EXEC install -d -o 0 -g dietpi -m 1775 /mnt/dietpi_userdata
 
 		#-----------------------------------------------------------------------------------
 		# Services
@@ -1956,6 +1971,7 @@ _EOF_
 		G_EXEC systemctl enable dietpi-preboot
 		G_EXEC systemctl enable dietpi-postboot
 		G_EXEC systemctl enable dietpi-kill_ssh
+		G_EXEC systemctl enable dietpi-motd.service dietpi-motd.timer
 
 		#-----------------------------------------------------------------------------------
 		# Cron jobs
@@ -2032,10 +2048,6 @@ _EOF_'
 		# Create and navigate to "/tmp/$G_PROGRAM_NAME" working directory, now assured to be tmpfs
 		G_EXEC mkdir -p "/tmp/$G_PROGRAM_NAME"
 		G_EXEC cd "/tmp/$G_PROGRAM_NAME"
-
-		local info_use_drive_manager='Can be installed and setup by DietPi-Drive_Manager.\nSimply run "dietpi-drive_manager" and select "Add network drive".'
-		echo -e "Samba client: $info_use_drive_manager" > /mnt/samba/readme.txt
-		echo -e "NFS client: $info_use_drive_manager" > /mnt/nfs_client/readme.txt
 
 		G_DIETPI-NOTIFY 2 'Resetting and adding dietpi.com SSH pub host key for DietPi-Survey/Bugreport uploads:'
 		G_EXEC mkdir -p /root/.ssh
@@ -2399,7 +2411,7 @@ _EOF_
 		G_EXEC eval 'echo -1 > /boot/dietpi/.install_stage'
 
 		G_DIETPI-NOTIFY 2 'Creating pre-login banner /etc/issue.d/dietpi-banner.issue'
-		[[ $G_GITBRANCH == 'master' ]] || G_EXEC /boot/dietpi/func/dietpi-banner issue
+		G_EXEC /boot/dietpi/func/dietpi-banner issue
 
 		if [[ $IMAGE_CREATOR$PREIMAGE_INFO != 00 ]]
 		then

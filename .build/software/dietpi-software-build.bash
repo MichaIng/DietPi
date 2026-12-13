@@ -9,11 +9,9 @@ if [[ -f '/boot/dietpi/func/dietpi-globals' ]]
 then
 	. /boot/dietpi/func/dietpi-globals
 else
-	curl -sSf "https://raw.githubusercontent.com/${G_GITOWNER:=MichaIng}/DietPi/${G_GITBRANCH:=master}/dietpi/func/dietpi-globals" -o /tmp/dietpi-globals || { echo 'Failed to download DietPi-Globals, aborting ...'; exit 1; }
-	# shellcheck disable=SC1091
-	. /tmp/dietpi-globals
-	G_EXEC rm /tmp/dietpi-globals
-	export G_GITOWNER G_GITBRANCH G_HW_ARCH_NAME=$(uname -m)
+	# shellcheck disable=SC1090
+	. <(curl -sSf "https://raw.githubusercontent.com/${G_GITOWNER:-MichaIng}/DietPi/${G_GITBRANCH:-master}/dietpi/func/dietpi-globals") || { echo 'Failed to download DietPi-Globals, aborting ...'; exit 1; }
+	export G_GITOWNER G_GITBRANCH G_HW_ARCH_NAME=$(uname -m) G_HW_MODEL=20
 	read -r debian_version < /etc/debian_version
 	case $debian_version in
 		'12.'*|'bookworm/sid') G_DISTRO=7;;
@@ -167,7 +165,7 @@ G_CONFIG_INJECT 'CONFIG_CHECK_CONNECTION_IP=' 'CONFIG_CHECK_CONNECTION_IP=127.0.
 (( $arch < 3 && $G_HW_ARCH == 3 )) && G_EXEC sysctl -w 'abi.cp15_barrier=2'
 
 # Shutdown on failures before the custom script is executed
-G_EXEC sed --follow-symlinks -i 's|Prompt_on_Failure$|{ journalctl -n 50; ss -tulpn; df -h; free -h; systemctl start poweroff.target; }|' rootfs/boot/dietpi/dietpi-login
+G_EXEC sed --follow-symlinks -i 's|Prompt_on_Failure$|{ journalctl -n 50; ss -tulpn; df -h; free -h; systemctl --job-mode=replace-irreversibly start poweroff.target; }|' rootfs/boot/dietpi/dietpi-login
 
 # Avoid DietPi-Survey uploads to not mess with the statistics
 G_EXEC rm rootfs/root/.ssh/known_hosts
@@ -180,7 +178,7 @@ echo '[ INFO ] Running $SCRIPT build script ...'
 [ '$GH_TOKEN' ] && export GH_TOKEN='$GH_TOKEN'
 bash -c "\$(curl -sSf 'https://raw.githubusercontent.com/$G_GITOWNER/DietPi/$G_GITBRANCH/.build/software/$SCRIPT/build.bash')"
 mkdir -v /output && mv -v /tmp/*.$EXT /output
-systemctl start poweroff.target
+systemctl --job-mode=replace-irreversibly start poweroff.target
 _EOF_
 
 ##########################################

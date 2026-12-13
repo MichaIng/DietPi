@@ -15,7 +15,7 @@
 		if [[ $REBOOT ]]
 		then
 			echo "[ INFO ] Performing final reboot $REBOOT"
-			systemctl start reboot.target
+			systemctl --job-mode=replace-irreversibly start reboot.target
 		fi
 	}
 	trap 'EXIT_TRAP' EXIT
@@ -27,7 +27,7 @@
 		> /dietpi_skip_partition_resize
 		mkdir -pv /etc/systemd/system/local-fs.target.wants
 		ln -sfv /etc/systemd/system/dietpi-fs_partition_resize.service /etc/systemd/system/local-fs.target.wants/dietpi-fs_partition_resize.service
-		systemctl start reboot.target
+		systemctl --job-mode=replace-irreversibly start reboot.target
 		exit 0
 	}
 
