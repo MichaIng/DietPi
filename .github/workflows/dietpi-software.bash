@@ -289,7 +289,7 @@ Process_Software()
 			'webiopi') aSERVICES[$i]='webiopi' aTCP[$i]='8002';;
 			'webmin') aSERVICES[$i]='webmin' aTCP[$i]='10000';;
 			'whodb') aSERVICES[$i]='whodb' aTCP[$i]='8091';;
-			'wifihotspot') aCOMMANDS[$i]='iptables -V' aSERVICES[$i]='isc-dhcp-server' aUDP[$i]='67';; # aSERVICES[$i]='hostapd' fails without actual WiFi interface
+			'wifihotspot') aCOMMANDS[$i]='iptables -V' aSERVICES[$i]='udhcpd' aUDP[$i]='67';; # aSERVICES[$i]='hostapd' fails without actual WiFi interface
 			'wireguard') aCOMMANDS[$i]='wg' aSERVICES[$i]='wg-quick@wg0' aUDP[$i]='51820' CAPABILITIES+=',CAP_NET_ADMIN';;
 			'wiringpi') aCOMMANDS[$i]='gpio -v | grep '\''gpio version'\';;
 			'x11') aCOMMANDS[$i]='X -version';;
@@ -542,8 +542,7 @@ fi
 # WiFi Hotspot
 if (( ${aINSTALL[wifihotspot]} ))
 then
-	# Use the host's default route interface and subnet for DHCP server and in case Tor to start
-	G_EXEC sed --follow-symlinks -i "/# Start DietPi-Software/i\sed -i '/INTERFACESv4/s/\$wifi_iface/$(G_GET_NET iface)/' /boot/dietpi/dietpi-software" rootfs/boot/dietpi/dietpi-login
+	# Use the host's IP address for Tor to start. The WiFi hotspot itself cannot be set up without WiFi interface.
 	G_EXEC sed --follow-symlinks -i "/# Start DietPi-Software/i\sed -i 's/192\.168\.42\.1/$(G_GET_NET ip)/' /boot/dietpi/dietpi-software" rootfs/boot/dietpi/dietpi-login
 	G_EXEC sed --follow-symlinks -i "/# Start DietPi-Software/i\sed -i 's/192\.168\.42\./$(G_GET_NET ip | sed 's/[0-9]*$//')/g' /boot/dietpi/dietpi-software" rootfs/boot/dietpi/dietpi-login
 fi

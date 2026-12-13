@@ -8421,113 +8421,11 @@ _EOF_
 
 		if To_Install wifihotspot
 		then
-			G_AGI hostapd isc-dhcp-server iptables
-			Configure_iptables
+			# Enable WiFi modules, if disabled, so that the WiFi interface can be detected
+			[[ -f '/etc/modprobe.d/dietpi-disable_wifi.conf' ]] && /boot/dietpi/func/dietpi-set_hardware wifimodules enable
 
-			# Unmask hostapd since it is masked via postinst when no config exists yet
-			G_EXEC systemctl unmask hostapd
-
-			# Enable WiFi modules
-			/boot/dietpi/func/dietpi-set_hardware wifimodules enable
-
-			# Detect interfaces
-			local eth_iface=$(G_GET_NET -t eth iface)
-			local wifi_iface=$(G_GET_NET -t wlan iface)
-
-			# DHCP server config
-			G_BACKUP_FP /etc/dhcp/dhcpd.conf
-			cat << '_EOF_' > /etc/dhcp/dhcpd.conf || exit 1
-authoritative;
-#default-lease-time 43200;
-#max-lease-time 86400;
-
-subnet 192.168.42.0 netmask 255.255.255.0 {
-	range 192.168.42.2 192.168.42.254;
-	option broadcast-address 192.168.42.255;
-	option routers 192.168.42.1;
-	option domain-name "local";
-	option domain-name-servers 9.9.9.9, 149.112.112.112;
-}
-_EOF_
-			# Assign detected WLAN interface
-			G_EXEC eval "echo 'INTERFACESv4=\"$wifi_iface\"' > /etc/default/isc-dhcp-server"
-
-			# Access point config
-			# - Parse dietpi.txt
-			local ssid=$(sed -n '/^[[:blank:]]*SOFTWARE_WIFI_HOTSPOT_SSID=/{s/^[^=]*=//p;q}' /boot/dietpi.txt)
-			local key=$(sed -n '/^[[:blank:]]*SOFTWARE_WIFI_HOTSPOT_KEY=/{s/^[^=]*=//p;q}' /boot/dietpi.txt)
-			local wifi4=$(sed -n '/^[[:blank:]]*SOFTWARE_WIFI_HOTSPOT_WIFI4=/{s/^[^=]*=//p;q}' /boot/dietpi.txt)
-			local wifi5=$(sed -n '/^[[:blank:]]*SOFTWARE_WIFI_HOTSPOT_WIFI5=/{s/^[^=]*=//p;q}' /boot/dietpi.txt)
-			local wifi6=$(sed -n '/^[[:blank:]]*SOFTWARE_WIFI_HOTSPOT_WIFI6=/{s/^[^=]*=//p;q}' /boot/dietpi.txt)
-			local freq5=$(sed -n '/^[[:blank:]]*SOFTWARE_WIFI_HOTSPOT_5G=/{s/^[^=]*=//p;q}' /boot/dietpi.txt)
-			# - Sanity checks
-			[[ $wifi4 == [01] ]] || wifi4=0
-			[[ $wifi5 == [01] ]] || wifi5=0
-			[[ $wifi6 == [01] ]] || wifi6=0
-			[[ $freq5 == [01] ]] || freq5=0
-			(( ${#key} > 7 )) || { G_DIETPI-NOTIFY 1 'WiFi key from dietpi.txt is too short (less than 8 characters), falling back to default: "dietpihotspot"'; key='dietpihotspot'; }
-			# - WiFi 5 implies 5 GHz and 5 GHz requires at least WiFi 4
-			(( $wifi5 )) && freq5=1
-			(( $freq5 && ! $wifi5 && ! $wifi6 )) && wifi4=1
-			# - Enable WMM with QoS if WiFi 4, 5, or 6 is enabled
-			local wmm_enabled=0
-			(( $wifi4 || $wifi5 || $wifi6 )) && wmm_enabled=1
-			# - Apply mode channel based on frequency
-			local mode='g'
-			if (( $freq5 ))
-			then
-				mode='a'
-				local channel=$(sed -n '/^[[:blank:]]*SOFTWARE_WIFI_HOTSPOT_5G_CHANNEL=/{s/^[^=]*=//p;q}' /boot/dietpi.txt)
-				disable_error=1 G_CHECK_VALIDINT "$channel" 32 177 || channel=36
-			else
-				local channel=$(sed -n '/^[[:blank:]]*SOFTWARE_WIFI_HOTSPOT_CHANNEL=/{s/^[^=]*=//p;q}' /boot/dietpi.txt)
-				disable_error=1 G_CHECK_VALIDINT "$channel" 1 13 || channel=3
-			fi
-			# - Create config
-			G_BACKUP_FP /etc/hostapd/hostapd.conf
-			cat << _EOF_ > /etc/hostapd/hostapd.conf || exit 1
-interface=$wifi_iface
-driver=nl80211
-ssid=${ssid:-DietPi-Hotspot}
-country_code=00
-hw_mode=$mode
-channel=$channel
-ieee80211n=$wifi4
-ieee80211ac=$wifi5
-ieee80211ax=$wifi6
-wmm_enabled=$wmm_enabled
-macaddr_acl=0
-auth_algs=1
-ignore_broadcast_ssid=0
-wpa=2
-wpa_passphrase=$key
-wpa_key_mgmt=WPA-PSK
-wpa_pairwise=TKIP
-rsn_pairwise=CCMP
-_EOF_
-			G_EXEC chmod 0600 /etc/hostapd/hostapd.conf
-
-			# Set WiFi country code
-			/boot/dietpi/func/dietpi-set_hardware wificountrycode
-
-			# Enable access point config
-			G_EXEC eval 'echo '\''DAEMON_CONF="/etc/hostapd/hostapd.conf"'\'' > /etc/default/hostapd'
-
-			Enable_IP_forwarding wifihotspot
-
-			# Enable iptables NAT rules
-			iptables -t nat -A POSTROUTING -s 192.168.42.0/24 -o "$eth_iface" -j MASQUERADE
-			iptables -A FORWARD -i "$eth_iface" -o "$wifi_iface" -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
-			iptables -A FORWARD -i "$wifi_iface" -o "$eth_iface" -j ACCEPT
-			ip6tables -t nat -A POSTROUTING -o "$eth_iface" -j MASQUERADE
-			ip6tables -A FORWARD -i "$eth_iface" -o "$wifi_iface" -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
-			ip6tables -A FORWARD -i "$wifi_iface" -o "$eth_iface" -j ACCEPT
-
-			# Save iptables rules, applied via /etc/network/interfaces.d/<iface>.conf
-			iptables-save > /etc/iptables.ipv4.nat
-			ip6tables-save > /etc/iptables.ipv6.nat
-
-			/boot/dietpi/dietpi-network apply "$wifi_iface" --enable --hotspot --ip 192.168.42.1/24
+			# Install and configure all components, and apply the hotspot to the WiFi interface
+			/boot/dietpi/dietpi-network apply "$(G_GET_NET -t wlan iface)" --enable --hotspot
 		fi
 
 		if To_Install torhotspot tor
@@ -8547,24 +8445,8 @@ TransPort 192.168.42.1:9040
 DNSPort 192.168.42.1:53
 AvoidDiskWrites 1
 _EOF_
-			# Flush iptables
-			iptables -F
-			iptables -t nat -F
-			ip6tables -F
-			ip6tables -t nat -F
-
-			# Generate Tor prerouting tables
-			local wifi_iface=$(G_GET_NET -t wlan iface)
-			iptables -t nat -A PREROUTING -i "$wifi_iface" -p tcp --dport 22 -j REDIRECT --to-ports 22
-			iptables -t nat -A PREROUTING -i "$wifi_iface" -p udp --dport 53 -j REDIRECT --to-ports 53
-			iptables -t nat -A PREROUTING -i "$wifi_iface" -p tcp --syn -j REDIRECT --to-ports 9040
-			ip6tables -t nat -A PREROUTING -i "$wifi_iface" -p tcp --dport 22 -j REDIRECT --to-ports 22
-			ip6tables -t nat -A PREROUTING -i "$wifi_iface" -p udp --dport 53 -j REDIRECT --to-ports 53
-			ip6tables -t nat -A PREROUTING -i "$wifi_iface" -p tcp --syn -j REDIRECT --to-ports 9040
-
-			# Save iptables rules, applied via /etc/network/interfaces
-			iptables-save > /etc/iptables.ipv4.nat
-			ip6tables-save > /etc/iptables.ipv6.nat
+			# Re-apply the WiFi Hotspot, to route its traffic through Tor via iptables rules
+			/boot/dietpi/dietpi-network apply "$(sed -n '/^[[:blank:]]*interface=/{s/^[^=]*=//p;q}' /etc/hostapd/hostapd.conf)"
 
 			# User: Test tor is functional
 			#https://check.torproject.org
@@ -15490,19 +15372,21 @@ _EOF_
 
 			[[ -d '/var/log/tor' ]] && G_EXEC rm -R /var/log/tor # pre-v6.27
 
-			# Uninstall WiFi Hotspot too, due to iptables needing reset
-			aSOFTWARE_INSTALL_STATE[wifihotspot]=-1
+			# Re-apply the WiFi Hotspot, if it stays installed, to reset the iptables rules for regular NAT and forwarding
+			(( ${aSOFTWARE_INSTALL_STATE[wifihotspot]} == 2 )) && [[ -f '/etc/hostapd/hostapd.conf' ]] && /boot/dietpi/dietpi-network apply "$(sed -n '/^[[:blank:]]*interface=/{s/^[^=]*=//p;q}' /etc/hostapd/hostapd.conf)"
 		fi
 
 		if To_Uninstall wifihotspot
 		then
-			G_AGP hostapd isc-dhcp-server
+			G_AGP hostapd udhcpd isc-dhcp-server
+			Remove_Service udhcpd
 
 			# Remove hotspot config files
-			[[ -f '/etc/dhcp/dhcpd.conf' ]] && G_EXEC rm /etc/dhcp/dhcpd.conf
+			[[ -f '/etc/udhcpd.conf' ]] && G_EXEC rm /etc/udhcpd.conf
+			[[ -f '/etc/dhcp/dhcpd.conf' ]] && G_EXEC rm /etc/dhcp/dhcpd.conf # pre-v10.10
 			[[ -f '/etc/hostapd/hostapd.conf' ]] && G_EXEC rm /etc/hostapd/hostapd.conf
-			[[ -f '/etc/default/isc-dhcp-server' ]] && G_EXEC rm /etc/default/isc-dhcp-server
-			[[ -f '/etc/default/hostapd' ]] && G_EXEC rm /etc/default/hostapd
+			[[ -f '/etc/default/isc-dhcp-server' ]] && G_EXEC rm /etc/default/isc-dhcp-server # pre-v10.10
+			[[ -f '/etc/default/hostapd' ]] && G_EXEC rm /etc/default/hostapd # pre-v10.10
 			[[ -f '/etc/iptables.ipv4.nat' ]] && G_EXEC rm /etc/iptables.ipv4.nat
 			[[ -f '/etc/iptables.ipv6.nat' ]] && G_EXEC rm /etc/iptables.ipv6.nat
 			[[ -f '/etc/sysctl.d/dietpi-wifihotspot.conf' ]] && G_EXEC rm /etc/sysctl.d/dietpi-wifihotspot.conf
