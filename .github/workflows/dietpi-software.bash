@@ -114,7 +114,7 @@ Process_Software()
 			'adsbfeeder') aSERVICES[$i]='adsb-setup' aTCP[$i]='1099' SYSCALLS+=' add_key keyctl bpf'; (( $emulation )) || aSERVICES[$i]+=' adsb-docker';; # Container cannot start in QEMU-emulated container. Else, depending on container startup race condition, the Dozzle port can be 9999 (default) or 1094 (changed by internal setup step). I remains 1094 on subsequent restarts, and other ports join depending on manual init setup selections.
 			'airsonic') (( $emulation )) || aSERVICES[$i]='airsonic' aTCP[$i]='8080' aDELAY[$i]=60;; # Fails in QEMU-emulated containers, probably due to missing device access
 			'alsa') aCOMMANDS[$i]='aplay -l';;
-			'amiberry') (( $arch == 1 )) && aCOMMANDS[$i]='/mnt/dietpi_userdata/amiberry/amiberry -h | grep '\''^\$VER: Amiberry '\' || aCOMMANDS[$i]='amiberry -h | grep '\''^\$VER: Amiberry '\';;
+			'amiberry') (( $arch == 1 )) && aCOMMANDS[$i]='/opt/amiberry/amiberry -h | grep '\''^\$VER: Amiberry '\' || aCOMMANDS[$i]='amiberry -h | grep '\''^\$VER: Amiberry '\';;
 			'amiberrylite') aCOMMANDS[$i]='amiberry-lite -h | grep '\''^\$VER: Amiberry-Lite '\';;
 			'apache') aSERVICES[$i]='apache2' aTCP[$i]='80';;
 			'aria2') aSERVICES[$i]='aria2' aTCP[$i]='6800';; # aTCP[$i]+=' 6881-6999';; # Listens on random port
