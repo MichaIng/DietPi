@@ -108,12 +108,10 @@ global
 	crt-base /etc/ssl/private
 
 	# Default ciphers to use on SSL-enabled listening sockets: https://configurator.tlsref.org/#server=haproxy&version=3.4.4&config=intermediate&openssl=3.0.20&guideline=6.0
-	ssl-default-bind-curves X25519:prime256v1:secp384r1
 	ssl-default-bind-ciphers ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305
 	ssl-default-bind-ciphersuites TLS_AES_128_GCM_SHA256:TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256
 	ssl-default-bind-options prefer-client-ciphers ssl-min-ver TLSv1.2 no-tls-tickets
 
-	ssl-default-server-curves X25519:prime256v1:secp384r1
 	ssl-default-server-ciphers ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305
 	ssl-default-server-ciphersuites TLS_AES_128_GCM_SHA256:TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256
 	ssl-default-server-options ssl-min-ver TLSv1.2 no-tls-tickets
@@ -173,6 +171,13 @@ for i in "$DIR/etc/$NAME/errors/"*.http; do G_EXEC eval "echo '${i#"$DIR"}' >> '
 # - postinst
 cat << _EOF_ > "$DIR/DEBIAN/postinst" || exit 1
 #!/bin/dash -e
+# Remove explicit curves lists, shipped up to v3.4.7-dietpi1, if untouched, to apply OpenSSL defaults, including post-quantum X25519MLKEM768 with OpenSSL 3.5 and above
+if [ "\$1" = 'configure' ] && [ "\$2" ] && dpkg --compare-versions "\$2" le '3.4.7-dietpi1' && [ -f '/etc/$NAME/$NAME.cfg' ] && grep -Eq '^[[:blank:]]*ssl-default-(bind|server)-curves[[:blank:]]+X25519:prime256v1:secp384r1[[:blank:]]*\$' '/etc/$NAME/$NAME.cfg'
+then
+	echo 'Removing explicit curves lists from $PRETTY config to apply OpenSSL defaults ...'
+	sed -Ei '/^[[:blank:]]*ssl-default-(bind|server)-curves[[:blank:]]+X25519:prime256v1:secp384r1[[:blank:]]*\$/d' '/etc/$NAME/$NAME.cfg'
+fi
+
 if [ -d '/run/systemd/system' ]
 then
 	if getent passwd $NAME > /dev/null
