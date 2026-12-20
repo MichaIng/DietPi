@@ -106,9 +106,17 @@ NAME='amiberry'
 PRETTY='Amiberry'
 ORGA='BlitterStudio'
 DESC='Optimised Amiga emulator'
-version=$(curl -sSf "${header[@]}" "https://api.github.com/repos/$ORGA/$NAME/releases/latest" | grep -Po '"tag_name": *"\K[^"]+(?=")')
-[[ $version ]] || Error_Exit "No latest $PRETTY version found"
-version=${version#v}
+# - ARMv7: Amiberry v8.6.0 dropped support for 32-bit hosts: https://github.com/BlitterStudio/amiberry/pull/2624
+if (( $G_HW_ARCH == 2 ))
+then
+	version='8.5.0'
+	amiberry_flags+=(-DUSE_{PCEM,JIT}=1)
+else
+	version=$(curl -sSf "${header[@]}" "https://api.github.com/repos/$ORGA/$NAME/releases/latest" | grep -Po '"tag_name": *"\K[^"]+(?=")')
+	[[ $version ]] || Error_Exit "No latest $PRETTY version found"
+	version=${version#v}
+	amiberry_flags+=('-DUSE_86BOX=1')
+fi
 G_DIETPI-NOTIFY 2 "Building $PRETTY version \e[33m$version"
 G_EXEC cd /tmp
 G_EXEC curl -sSfLO "https://github.com/$ORGA/$NAME/archive/v$version.tar.gz"
@@ -117,7 +125,7 @@ G_EXEC tar xf "v$version.tar.gz"
 G_EXEC rm "v$version.tar.gz"
 G_EXEC cd "$NAME-$version"
 # - Add SDL3 to rpath: BUNDLE_SDL=1
-G_EXEC_OUTPUT=1 G_EXEC cmake -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH='/tmp/deps' -DCMAKE_INSTALL_PREFIX='/usr' "${amiberry_flags[@]}" -DUSE_{GPIOD,DBUS,IPC_SOCKET}=0 -DUSE_{PCEM,VIDEOGRAB,MPG123,UAENET_PCAP,UAENET_TAP,LIBSERIALPORT,PORTMIDI,LIBENET,ZSTD,JIT}=1 -DWITH_LTO=1 -DBUNDLE_SDL=1
+G_EXEC_OUTPUT=1 G_EXEC cmake -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH='/tmp/deps' -DCMAKE_INSTALL_PREFIX='/usr' "${amiberry_flags[@]}" -DUSE_{GPIOD,DBUS,IPC_SOCKET}=0 -DUSE_{VIDEOGRAB,MPG123,UAENET_PCAP,UAENET_TAP,LIBSERIALPORT,PORTMIDI,LIBENET,ZSTD}=1 -DWITH_LTO=1 -DBUNDLE_SDL=1
 G_EXEC_OUTPUT=1 G_EXEC cmake --build build
 G_EXEC strip --remove-section=.comment --remove-section=.note "build/$NAME"
 
