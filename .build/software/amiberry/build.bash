@@ -110,7 +110,7 @@ DESC='Optimised Amiga emulator'
 if (( $G_HW_ARCH == 2 ))
 then
 	version='8.5.0'
-	amiberry_flags+=(-DUSE_{PCEM,JIT}=1)
+	amiberry_flags+=('-USE_JIT=1' '-DUSE_PCEM=1')
 else
 	version=$(curl -sSf "${header[@]}" "https://api.github.com/repos/$ORGA/$NAME/releases/latest" | grep -Po '"tag_name": *"\K[^"]+(?=")')
 	[[ $version ]] || Error_Exit "No latest $PRETTY version found"
