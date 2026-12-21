@@ -7601,8 +7601,46 @@ _EOF_
 			# Permissions
 			G_EXEC chown -R www-data:www-data /var/www/wordpress
 
-			# Create MariaDB database
-			/boot/dietpi/func/create_mysql_db wordpress wordpress <<< "$GLOBAL_PW"
+			# Fresh install: Create MariaDB database with random password, and pre-create config file with strict permissions, so that the web installer skips the database setup
+			# - If only one of both exists, it may be intentional, e.g. a different database server or a partial restore, hence leave it to the admin.
+			if [[ ! -f '/var/www/wordpress/wp-config.php' && ! -d '/var/lib/mysql/wordpress' ]]
+			then
+				local password=$(openssl rand -hex 16) keys=$(openssl rand -base64 384 -A)
+				/boot/dietpi/func/create_mysql_db wordpress wordpress <<< "$password"
+				G_EXEC install -g www-data -m 0640 /dev/stdin /var/www/wordpress/wp-config.php << _EOF_
+<?php
+define( 'DB_NAME', 'wordpress' );
+define( 'DB_USER', 'wordpress' );
+define( 'DB_PASSWORD', '$password' );
+define( 'DB_HOST', 'localhost' );
+define( 'DB_CHARSET', 'utf8mb4' );
+define( 'DB_COLLATE', '' );
+
+define( 'AUTH_KEY',         '${keys:0:48}' );
+define( 'SECURE_AUTH_KEY',  '${keys:48:48}' );
+define( 'LOGGED_IN_KEY',    '${keys:96:48}' );
+define( 'NONCE_KEY',        '${keys:144:48}' );
+define( 'AUTH_SALT',        '${keys:192:48}' );
+define( 'SECURE_AUTH_SALT', '${keys:240:48}' );
+define( 'LOGGED_IN_SALT',   '${keys:288:48}' );
+define( 'NONCE_SALT',       '${keys:336:48}' );
+
+\$table_prefix = 'wp_';
+
+define( 'WP_DEBUG', false );
+
+if ( ! defined( 'ABSPATH' ) ) {
+	define( 'ABSPATH', __DIR__ . '/' );
+}
+
+require_once ABSPATH . 'wp-settings.php';
+_EOF_
+			# Reinstall: Apply strict permissions to existing config file
+			elif [[ -f '/var/www/wordpress/wp-config.php' ]]
+			then
+				G_EXEC chown root:www-data /var/www/wordpress/wp-config.php
+				G_EXEC chmod 0640 /var/www/wordpress/wp-config.php
+			fi
 		fi
 
 		if To_Install freshrss
@@ -8572,8 +8610,21 @@ _EOF_
 			# Enable required PHP modules: https://github.com/sabre-io/Baikal/wiki/Baïkal-dependencies
 			G_EXEC phpenmod xml mbstring pdo_mysql
 
-			# Database
-			/boot/dietpi/func/create_mysql_db baikal baikal <<< "$GLOBAL_PW"
+			# Fresh install: Create MariaDB database with random password, and pre-create config file with strict permissions and the database settings, which the web installer shows pre-filled
+			# - If only one of both exists, it may be intentional, e.g. SQLite or a different database server, or a partial restore, hence leave it to the admin.
+			if [[ ! -f '/var/www/baikal/config/baikal.yaml' && ! -d '/var/lib/mysql/baikal' ]]
+			then
+				local password=$(openssl rand -hex 16)
+				/boot/dietpi/func/create_mysql_db baikal baikal <<< "$password"
+				G_EXEC install -o www-data -m 0600 /dev/stdin /var/www/baikal/config/baikal.yaml << _EOF_
+database:
+    backend: mysql
+    mysql_host: localhost
+    mysql_dbname: baikal
+    mysql_username: baikal
+    mysql_password: $password
+_EOF_
+			fi
 
 			# Web server configs: http://sabre.io/baikal/install/ + https://github.com/bambocher/docker-baikal/blob/master/lighttpd.conf
 			# - Apache
@@ -8608,9 +8659,10 @@ location = /.well-known/carddav { return 301 /baikal/html/dav.php; }
 location = /.well-known/caldav  { return 301 /baikal/html/dav.php; }' > /etc/nginx/sites-dietpi/dietpi-dav_redirect.conf
 			fi
 
-			# Permissions
+			# Permissions: Config and data directories are accessed by PHP only
 			G_EXEC chown -R www-data:root /var/www/baikal/{Specific,config}
 			G_EXEC find /var/www/baikal/{Specific,config} \( -name '.ht*' -o -name '.git*' \) -exec chown root {} +
+			G_EXEC chmod 0700 /var/www/baikal/{Specific,config}
 		fi
 
 		if To_Install mumbleserver mumble-server
@@ -11071,9 +11123,31 @@ _EOF_
 			# User
 			Create_User -d /etc/gogs -s /bin/dash gogs
 
-			# Directories + permissions
+			# Fresh install: Pre-create config file with strict permissions and settings, which the web installer shows pre-filled. Gogs preserves the file mode when saving the config.
+			if [[ ! -f '/etc/gogs/custom/conf/app.ini' ]]
+			then
+				G_EXEC mkdir -p /etc/gogs/custom/conf
+				G_EXEC install -m 0600 /dev/stdin /etc/gogs/custom/conf/app.ini << '_EOF_'
+RUN_USER = gogs
+
+[database]
+TYPE = mysql
+HOST = /run/mysqld/mysqld.sock
+NAME = gogs
+USER = gogs
+
+[repository]
+ROOT = /mnt/dietpi_userdata/gogs-repo
+
+[log]
+ROOT_PATH = /var/log/gogs
+_EOF_
+			fi
+
+			# Directories + permissions: The install directory contains config and data, accessed by Gogs only
 			Create_Userdata_Dirs -u gogs /mnt/dietpi_userdata/gogs-repo
 			G_EXEC chown -R gogs:gogs /etc/gogs /mnt/dietpi_userdata/gogs-repo
+			G_EXEC chmod 0700 /etc/gogs
 
 			# Database
 			/boot/dietpi/func/create_mysql_db gogs gogs <<< "$GLOBAL_PW"
