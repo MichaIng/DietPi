@@ -360,10 +360,10 @@ aARCH[$software_id]='armv6 armv7 arm64 amd64 riscv64'
 aREGEX[$software_id]='https://github\.com/prometheus/prometheus/releases/download/.*/prometheus-[0-9][^/]*\.linux-\$arch\.tar\.gz'
 
 software_id='solidping'
-aURL[$software_id]='https://api.github.com/repos/fclairamb/solidping/releases/latest'
+aURL[$software_id]='https://api.github.com/repos/solidping/solidping/releases/latest'
 aCHECK[$software_id]='echo "$response" | grep -Po "\"browser_download_url\": *\"\K[^\"]*\/solidping-linux-$arch\.gz(?=\")"'
 aARCH[$software_id]='arm64 amd64 riscv64'
-aREGEX[$software_id]='https://github\.com/fclairamb/solidping/releases/download/.*/solidping-linux-\$arch\.gz'
+aREGEX[$software_id]='https://github\.com/solidping/solidping/releases/download/.*/solidping-linux-\$arch\.gz'
 
 software_id='nextexplorer'
 aURL[$software_id]='https://api.github.com/repos/cerede2000/NextExplorer/releases/latest'
