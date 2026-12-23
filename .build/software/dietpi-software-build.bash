@@ -54,7 +54,7 @@ do
 	esac
 	shift
 done
-[[ $NAME =~ ^('amiberry'|'amiberry-lite'|'domoticz'|'gzdoom'|'gmediarender'|'gogs'|'haproxy'|'shairport-sync'|'squeezelite'|'unbound'|'vaultwarden'|'ympd')$ ]] || Error_Exit "Invalid software title \"$NAME\" passed"
+[[ $NAME =~ ^('amiberry'|'amiberry-lite'|'domoticz'|'gzdoom'|'gmediarender'|'gogs'|'haproxy'|'immich'|'shairport-sync'|'squeezelite'|'unbound'|'vaultwarden'|'ympd')$ ]] || Error_Exit "Invalid software title \"$NAME\" passed"
 [[ $NAME == 'gogs' ]] && EXT='7z' || EXT='deb'
 case $DISTRO in
 	'bookworm') dist=7;;
@@ -70,6 +70,8 @@ case $ARCH in
 	'riscv64') image="RISC-V-${DISTRO^}" arch=11; (( $dist < 8 )) && Error_Exit "Invalid distro \"$DISTRO\" for arch \"$ARCH\" passed, only \"trixie\" or newer is supported";;
 	*) Error_Exit "Invalid architecture \"$ARCH\" passed";;
 esac
+[[ $NAME == 'immich' && $arch != 3 && $arch != 10 ]] && Error_Exit "Invalid software title \"$NAME\" for arch \"$ARCH\" passed"
+[[ $NAME == 'immich' && $dist -lt 8 ]] && Error_Exit "Invalid distro \"$DISTRO\" for software title \"$NAME\" passed, only \"trixie\" or newer is supported"
 image="DietPi_Container-$image.img"
 
 SCRIPT=$NAME

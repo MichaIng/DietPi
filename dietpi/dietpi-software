@@ -1430,7 +1430,7 @@ Names are accepted as well, e.g. "Node-RED". Legacy numeric IDs are still suppor
 		aSOFTWARE_DESC[$software_id]='Uptime monitoring with status pages and alerting'
 		aSOFTWARE_CATX[$software_id]=8
 		aSOFTWARE_DOCS[$software_id]='https://dietpi.com/docs/software/system_stats/#solidping'
-		# - ARMv6/7: https://github.com/fclairamb/solidping/releases
+		# - ARMv6/7: https://github.com/solidping/solidping/releases
 		aSOFTWARE_AVAIL_G_HW_ARCH[$software_id,1]=0
 		aSOFTWARE_AVAIL_G_HW_ARCH[$software_id,2]=0
 
@@ -6868,21 +6868,17 @@ _EOF_
 				*) local arch='x64';;
 			esac
 
-			local fallback_url="https://github.com/Kareadita/Kavita/releases/download/v0.9.1.4/kavita-linux-$arch.tar.gz"
+			local fallback_url="https://github.com/Kareadita/Kavita/releases/download/v0.9.2/kavita-linux-$arch.tar.gz"
 			Download_Install "$(curl -sSfL 'https://api.github.com/repos/Kareadita/Kavita/releases/latest' | grep -Po "\"browser_download_url\": *\"\K[^\"]*\/kavita-linux-$arch\.tar\.gz(?=\")")"
 			G_EXEC chmod +x Kavita/Kavita
 
 			# Change default port to 2036 to avoid conflict with Shairport Sync
-			G_CONFIG_INJECT '"Port":' '  "Port": 2036,' Kavita/config/appsettings-init.json
+			G_CONFIG_INJECT '"Port":' '  "Port": 2036,' Kavita/appsettings-init.json
 
 			# Reinstall: Preserve config dir
 			if [[ -d '/opt/kavita' ]]
 			then
-				if [[ -d '/opt/kavita/config' ]]
-				then
-					G_EXEC rm -R Kavita/config
-					G_EXEC mv /opt/kavita/config Kavita/
-				fi
+				[[ -d '/opt/kavita/config' ]] && G_EXEC mv /opt/kavita/config Kavita/
 				G_EXEC rm -R /opt/kavita
 			fi
 			G_EXEC mv Kavita /opt/kavita
@@ -7252,6 +7248,8 @@ _EOF_
 					cat << _EOF_ > /etc/frp/frpc.toml
 serverAddr = "$server_addr"
 serverPort = $server_port
+# Retry to connect to the server, instead of exiting if the first attempt fails
+loginFailExit = false
 
 webServer.addr = "0.0.0.0"
 webServer.port = 7400
@@ -7603,8 +7601,48 @@ _EOF_
 			# Permissions
 			G_EXEC chown -R www-data:www-data /var/www/wordpress
 
-			# Create MariaDB database
-			/boot/dietpi/func/create_mysql_db wordpress wordpress <<< "$GLOBAL_PW"
+			# Fresh install: Create MariaDB database with random password, and pre-create config file with strict permissions, so that the web installer skips the database setup
+			# - If only one of both exists, it may be intentional, e.g. a different database server or a partial restore, hence leave it to the admin.
+			if [[ ! -f '/var/www/wordpress/wp-config.php' && ! -d '/var/lib/mysql/wordpress' ]]
+			then
+				local password=$(openssl rand -hex 16) keys
+				# 384 random bytes are printed as 8 lines with 64 Base64 characters each, one line per key
+				mapfile -t keys < <(openssl rand -base64 384)
+				/boot/dietpi/func/create_mysql_db wordpress wordpress <<< "$password"
+				G_EXEC install -g www-data -m 0640 /dev/stdin /var/www/wordpress/wp-config.php << _EOF_
+<?php
+define( 'DB_NAME', 'wordpress' );
+define( 'DB_USER', 'wordpress' );
+define( 'DB_PASSWORD', '$password' );
+define( 'DB_HOST', 'localhost' );
+define( 'DB_CHARSET', 'utf8mb4' );
+define( 'DB_COLLATE', '' );
+
+define( 'AUTH_KEY',         '${keys[0]}' );
+define( 'SECURE_AUTH_KEY',  '${keys[1]}' );
+define( 'LOGGED_IN_KEY',    '${keys[2]}' );
+define( 'NONCE_KEY',        '${keys[3]}' );
+define( 'AUTH_SALT',        '${keys[4]}' );
+define( 'SECURE_AUTH_SALT', '${keys[5]}' );
+define( 'LOGGED_IN_SALT',   '${keys[6]}' );
+define( 'NONCE_SALT',       '${keys[7]}' );
+
+\$table_prefix = 'wp_';
+
+define( 'WP_DEBUG', false );
+
+if ( ! defined( 'ABSPATH' ) ) {
+	define( 'ABSPATH', __DIR__ . '/' );
+}
+
+require_once ABSPATH . 'wp-settings.php';
+_EOF_
+			# Reinstall: Apply strict permissions to existing config file
+			elif [[ -f '/var/www/wordpress/wp-config.php' ]]
+			then
+				G_EXEC chown root:www-data /var/www/wordpress/wp-config.php
+				G_EXEC chmod 0640 /var/www/wordpress/wp-config.php
+			fi
 		fi
 
 		if To_Install freshrss
@@ -8574,8 +8612,21 @@ _EOF_
 			# Enable required PHP modules: https://github.com/sabre-io/Baikal/wiki/Baïkal-dependencies
 			G_EXEC phpenmod xml mbstring pdo_mysql
 
-			# Database
-			/boot/dietpi/func/create_mysql_db baikal baikal <<< "$GLOBAL_PW"
+			# Fresh install: Create MariaDB database with random password, and pre-create config file with strict permissions and the database settings, which the web installer shows pre-filled
+			# - If only one of both exists, it may be intentional, e.g. SQLite or a different database server, or a partial restore, hence leave it to the admin.
+			if [[ ! -f '/var/www/baikal/config/baikal.yaml' && ! -d '/var/lib/mysql/baikal' ]]
+			then
+				local password=$(openssl rand -hex 16)
+				/boot/dietpi/func/create_mysql_db baikal baikal <<< "$password"
+				G_EXEC install -o www-data -m 0600 /dev/stdin /var/www/baikal/config/baikal.yaml << _EOF_
+database:
+    backend: mysql
+    mysql_host: localhost
+    mysql_dbname: baikal
+    mysql_username: baikal
+    mysql_password: $password
+_EOF_
+			fi
 
 			# Web server configs: http://sabre.io/baikal/install/ + https://github.com/bambocher/docker-baikal/blob/master/lighttpd.conf
 			# - Apache
@@ -8610,9 +8661,10 @@ location = /.well-known/carddav { return 301 /baikal/html/dav.php; }
 location = /.well-known/caldav  { return 301 /baikal/html/dav.php; }' > /etc/nginx/sites-dietpi/dietpi-dav_redirect.conf
 			fi
 
-			# Permissions
+			# Permissions: Config and data directories are accessed by PHP only
 			G_EXEC chown -R www-data:root /var/www/baikal/{Specific,config}
 			G_EXEC find /var/www/baikal/{Specific,config} \( -name '.ht*' -o -name '.git*' \) -exec chown root {} +
+			G_EXEC chmod 0700 /var/www/baikal/{Specific,config}
 		fi
 
 		if To_Install mumbleserver mumble-server
@@ -9133,9 +9185,9 @@ directory.default.set = /mnt/dietpi_userdata/downloads
 # Session dir
 session.path.set = /mnt/dietpi_userdata/downloads/.session
 # Save session every 5 minutes
-schedule2 = session_save, 240, 300, ((session.save))
+schedule = session_save, 240, 300, ((session.save))
 # Close torrents on low diskspace, check every minute
-schedule2 = monitor_diskspace, 15, 60, ((close_low_diskspace, 1000M))
+schedule = monitor_diskspace, 15, 60, ((close_low_diskspace, 1000M))
 system.umask.set = 002
 # Max memory mapping size, not max physical RAM usage!
 pieces.memory.max.set = ${RAM_PHYS}M
@@ -9150,9 +9202,7 @@ network.port_range.set = 49164-49164
 network.scgi.open_local = /run/rtorrent/rpc.socket
 
 ### Network limits
-network.http.max_open.set = $(Optimise_BitTorrent 2)
 network.max_open_files.set = $(( $(Optimise_BitTorrent 2) * 2 ))
-network.max_open_sockets.set = $(Optimise_BitTorrent 2)
 # Global max download/upload rate in KiB, "0" for unlimited
 throttle.global_down.max_rate.set_kb = 0
 throttle.global_up.max_rate.set_kb = 0
@@ -11075,9 +11125,31 @@ _EOF_
 			# User
 			Create_User -d /etc/gogs -s /bin/dash gogs
 
-			# Directories + permissions
+			# Fresh install: Pre-create config file with strict permissions and settings, which the web installer shows pre-filled. Gogs preserves the file mode when saving the config.
+			if [[ ! -f '/etc/gogs/custom/conf/app.ini' ]]
+			then
+				G_EXEC mkdir -p /etc/gogs/custom/conf
+				G_EXEC install -m 0600 /dev/stdin /etc/gogs/custom/conf/app.ini << '_EOF_'
+RUN_USER = gogs
+
+[database]
+TYPE = mysql
+HOST = /run/mysqld/mysqld.sock
+NAME = gogs
+USER = gogs
+
+[repository]
+ROOT = /mnt/dietpi_userdata/gogs-repo
+
+[log]
+ROOT_PATH = /var/log/gogs
+_EOF_
+			fi
+
+			# Directories + permissions: The install directory contains config and data, accessed by Gogs only
 			Create_Userdata_Dirs -u gogs /mnt/dietpi_userdata/gogs-repo
 			G_EXEC chown -R gogs:gogs /etc/gogs /mnt/dietpi_userdata/gogs-repo
+			G_EXEC chmod 0700 /etc/gogs
 
 			# Database
 			/boot/dietpi/func/create_mysql_db gogs gogs <<< "$GLOBAL_PW"
@@ -11948,7 +12020,8 @@ _EOF_
 				Create_Config /mnt/dietpi_userdata/papermc/plugins/Geyser-Spigot/config.yml papermc 1800 1 &&
 				G_CONFIG_INJECT 'auth-type:[[:blank:]]' '  auth-type: floodgate' /mnt/dietpi_userdata/papermc/plugins/Geyser-Spigot/config.yml
 			else
-				Create_Config /mnt/dietpi_userdata/papermc/permissions.yml papermc 1800 1
+				# Paper's global config is created after the last server.properties write during startup, and in all supported versions.
+				Create_Config /mnt/dietpi_userdata/papermc/config/paper-global.yml papermc 1800 1
 			fi
 			G_CONFIG_INJECT 'enable-rcon=' 'enable-rcon=true' /mnt/dietpi_userdata/papermc/server.properties
 			GCI_PASSWORD=1 G_CONFIG_INJECT 'rcon.password=' "rcon.password=$GLOBAL_PW" /mnt/dietpi_userdata/papermc/server.properties
@@ -12181,13 +12254,33 @@ _EOF_
 			G_EXEC chown -R zigbee2mqtt: zigbee2mqtt
 			G_EXEC_OUTPUT=1 G_EXEC setpriv --re{u,g}id='zigbee2mqtt' --clear-groups --reset-env -- env HOME="$PWD/zigbee2mqtt/home" npm i --prefix zigbee2mqtt/app --cache zigbee2mqtt/home/.npm --omit dev --omit optional --no-save --no-audit 'zigbee2mqtt@latest'
 			G_EXEC chown -R 0:0 zigbee2mqtt/app
-			[[ -d '/opt/zigbee2mqtt' ]] && G_EXEC rm -R /opt/zigbee2mqtt
-			G_EXEC mv zigbee2mqtt/app /opt/zigbee2mqtt
-			G_EXEC rm -R zigbee2mqtt
 
 			# Data dir: It contains the Zigbee network key and MQTT credentials, hence access is restricted to the service user.
 			Create_Userdata_Dirs -o zigbee2mqtt -g zigbee2mqtt -m 0700 /mnt/dietpi_userdata/zigbee2mqtt
+
+			# Migrate data of a manual installation, which uses the "data" dir inside the install dir by default, since the install dir is replaced.
+			# - The "data" dir is part of the Git repository, hence check for the config.
+			# - If a config exists in our data dir already, preserve the old data as backup instead.
+			# - Skip if the "data" dir is a symlink to our data dir already.
+			if [[ -f '/opt/zigbee2mqtt/data/configuration.yaml' && ! '/opt/zigbee2mqtt/data' -ef '/mnt/dietpi_userdata/zigbee2mqtt' ]]
+			then
+				if [[ -f '/mnt/dietpi_userdata/zigbee2mqtt/configuration.yaml' ]]
+				then
+					G_DIETPI-NOTIFY 2 'Moving data of the previous instance from /opt/zigbee2mqtt/data to /mnt/dietpi_userdata/zigbee2mqtt/opt_data_backup, since /mnt/dietpi_userdata/zigbee2mqtt contains a config already'
+					[[ -e '/mnt/dietpi_userdata/zigbee2mqtt/opt_data_backup' ]] && G_EXEC rm -R /mnt/dietpi_userdata/zigbee2mqtt/opt_data_backup
+					G_EXEC cp -a /opt/zigbee2mqtt/data/. /mnt/dietpi_userdata/zigbee2mqtt/opt_data_backup
+				else
+					G_DIETPI-NOTIFY 2 'Migrating data of the previous instance from /opt/zigbee2mqtt/data to /mnt/dietpi_userdata/zigbee2mqtt'
+					G_EXEC cp -a /opt/zigbee2mqtt/data/. /mnt/dietpi_userdata/zigbee2mqtt/
+					# "cp -a" applies owner and mode of the source dir to the existing target dir as well.
+					G_EXEC chmod 0700 /mnt/dietpi_userdata/zigbee2mqtt
+				fi
+			fi
 			G_EXEC chown -R zigbee2mqtt:zigbee2mqtt /mnt/dietpi_userdata/zigbee2mqtt
+
+			[[ -d '/opt/zigbee2mqtt' ]] && G_EXEC rm -R /opt/zigbee2mqtt
+			G_EXEC mv zigbee2mqtt/app /opt/zigbee2mqtt
+			G_EXEC rm -R zigbee2mqtt
 
 			# Config: On fresh installs, enable the onboarding page, which allows to select the Zigbee adapter and review all settings in the browser, at the same port as the web interface.
 			# - The onboarding page shows all settings without authentication, including the MQTT password. Hence the global software password is not used for MQTT, nor as web interface auth token, which can be set on the onboarding page.
@@ -13093,8 +13186,8 @@ _EOF_
 			Download_Install "$(curl -sSfL 'https://api.github.com/repos/supervc-stack/VectorChord/releases/latest' | grep -Po "\"browser_download_url\": *\"\K[^\"]*-$version-vchord_[^\"\/]*_$arch\.deb(?=\")")"
 
 			# Download Immich source
-			version=$(curl -sSfL 'https://api.github.com/repos/immich-app/immich/releases/latest' | grep -Po '"tag_name": *"\K[^"]+')
-			[[ $version ]] || { version='v3.4.2'; G_DIETPI-NOTIFY 1 "Automatic latest ${aSOFTWARE_NAME[$software_id]} version detection failed. Version \"$version\" will be installed as fallback, but a newer version might be available. Please report this at: https://github.com/MichaIng/DietPi/issues"; }
+			# - Pinned to latest v3 release, since v4 requires Rust and libvips v8.19 to build: https://github.com/MichaIng/DietPi/issues/8562
+			version='v3.4.3'
 			Download_Install "https://github.com/immich-app/immich/archive/$version.tar.gz"
 
 			# Move source to disk to reduce RAM usage during heavy build
@@ -13286,8 +13379,8 @@ _EOF_
 				G_AGI "${aDEPS[@]}"
 				unset -v aDEPS
 			else
-				local version=$(curl -sSfL 'https://api.github.com/repos/immich-app/immich/releases/latest' | grep -Po '"tag_name": *"\K[^"]+')
-				[[ $version ]] || { version='v3.4.2'; G_DIETPI-NOTIFY 1 "Automatic latest ${aSOFTWARE_NAME[$software_id]} version detection failed. Version \"$version\" will be installed as fallback, but a newer version might be available. Please report this at: https://github.com/MichaIng/DietPi/issues"; }
+				# - Pinned to the same version as Immich core: https://github.com/MichaIng/DietPi/issues/8562
+				local version='v3.4.3'
 				Download_Install "https://github.com/immich-app/immich/archive/$version.tar.gz"
 				immich_src="immich-${version#v}"
 			fi
@@ -13402,6 +13495,9 @@ _EOF_
 			G_EXEC python3 -m venv --upgrade-deps /opt/paperless-ngx/venv
 			# - PyTorch from its CPU index, since the PyPI wheels pull ~3 GiB CUDA dependencies on all Linux systems: https://github.com/MichaIng/DietPi/discussions/5489
 			# - Eager upgrade strategy to upgrade dependencies of an existing venv as well
+			# - Patched sqlite-vec from the URL in pyproject.toml [tool.uv.sources], since pip ignores it and it is not on PyPI: https://dietpi.com/forum/t/25631
+			local sqlite_vec=$(grep -Po "url = \"\Khttps://[^\"]+/sqlite_vec-[^\"]+-manylinux_[0-9_]+_$G_HW_ARCH_NAME\.whl(?=\")" /opt/paperless-ngx/pyproject.toml)
+			[[ $sqlite_vec ]] && G_EXEC_OUTPUT=1 G_EXEC /opt/paperless-ngx/venv/bin/pip install -U "sqlite-vec @ $sqlite_vec"
 			G_EXEC_OUTPUT=1 G_EXEC /opt/paperless-ngx/venv/bin/pip install -U --upgrade-strategy eager --extra-index-url 'https://download.pytorch.org/whl/cpu' --only-deps '/opt/paperless-ngx[webserver]'
 
 			# User
@@ -13460,8 +13556,9 @@ _EOF_
 			then
 				G_EXEC mkdir /mnt/dietpi_userdata/paperless-ngx/data/index
 				G_EXEC chown paperless:dietpi /mnt/dietpi_userdata/paperless-ngx/data/index
-				G_EXEC "${paperless_manage[@]}" document_index reindex
 			fi
+			# - Rebuild the search index if needed, e.g. after a schema change with an update, like the upstream container does on every start: https://dietpi.com/forum/t/25631
+			G_EXEC "${paperless_manage[@]}" document_index reindex --if-needed --no-progress-bar
 			# - Creates the user only if it does not exist yet
 			# - The password is passed via STDIN and environment variable, to not show it in the process list.
 			G_EXEC setpriv --reuid='paperless' --regid='dietpi' --init-groups --reset-env -- bash -c 'IFS= read -r PAPERLESS_ADMIN_PASSWORD; export PAPERLESS_ADMIN_PASSWORD PAPERLESS_ADMIN_USER=admin PAPERLESS_CONFIGURATION_PATH=/mnt/dietpi_userdata/paperless-ngx/paperless.conf; exec /opt/paperless-ngx/venv/bin/python3 /opt/paperless-ngx/src/manage.py manage_superuser' <<< "$GLOBAL_PW"
@@ -14021,8 +14118,8 @@ _EOF_
 			# Download
 			Min_Total_Memory 512 # >200 MiB binary size decompressed in /tmp
 			local arch=$(dpkg --print-architecture)
-			local fallback_url="https://github.com/fclairamb/solidping/releases/download/v0.52.0/solidping-linux-$arch.gz"
-			Download_Install "$(curl -sSfL 'https://api.github.com/repos/fclairamb/solidping/releases/latest' | grep -Po "\"browser_download_url\": *\"\K[^\"]*\/solidping-linux-$arch\.gz(?=\")")" /opt/solidping/solidping
+			local fallback_url="https://github.com/solidping/solidping/releases/download/v0.52.0/solidping-linux-$arch.gz"
+			Download_Install "$(curl -sSfL 'https://api.github.com/repos/solidping/solidping/releases/latest' | grep -Po "\"browser_download_url\": *\"\K[^\"]*\/solidping-linux-$arch\.gz(?=\")")" /opt/solidping/solidping
 			G_EXEC chmod +x /opt/solidping/solidping
 
 			# User
@@ -14542,7 +14639,7 @@ _EOF_
 			[[ -f '/lib/systemd/system/mympd.service' ]] && G_EXEC rm /lib/systemd/system/mympd.service
 			command -v mympd > /dev/null && G_EXEC rm "$(command -v mympd)"
 			command -v mympd-config > /dev/null && G_EXEC rm "$(command -v mympd-config)" # myMPD pre-v8.0.0
-			command -v mympd-script > /dev/null && G_EXEC rm "$(command -v mympd-script)"
+			command -v mympd-script > /dev/null && G_EXEC rm "$(command -v mympd-script)" # myMPD pre-v27.0.0
 			[[ -d '/usr/share/doc/mympd' ]] && G_EXEC rm -R /usr/share/doc/mympd
 			G_EXEC rm -f /usr/share/man/man1/mympd* /etc/mympd.conf* # /etc: myMPD pre-v8.0.0
 		fi

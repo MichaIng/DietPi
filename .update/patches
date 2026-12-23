@@ -3194,12 +3194,52 @@ _EOF_
 			G_EXEC sed --follow-symlinks -i '/#RUTORRENT_DIETPI/,/#RUTORRENT_DIETPI/d' /etc/lighttpd/lighttpd.conf
 		fi
 
+		# WordPress: Apply strict permissions to the config file, aligned with fresh installs. The web installer applies mode 0666.
+		if [[ -f '/var/www/wordpress/wp-config.php' ]]
+		then
+			G_DIETPI-NOTIFY 2 'Applying strict permissions to WordPress config file'
+			G_EXEC chown root:www-data /var/www/wordpress/wp-config.php
+			G_EXEC chmod 0640 /var/www/wordpress/wp-config.php
+		fi
+
+		# Baïkal: Make config and data directories accessible by PHP only, aligned with fresh installs
+		for dir in /var/www/baikal/{Specific,config}
+		do
+			[[ -d $dir ]] || continue
+			G_DIETPI-NOTIFY 2 "Applying strict permissions to Baïkal directory $dir"
+			G_EXEC chmod 0700 "$dir"
+		done
+
+		# Gogs: Make install directory, which contains config and data, accessible by Gogs only, aligned with fresh installs
+		if [[ -d '/etc/gogs' ]]
+		then
+			G_DIETPI-NOTIFY 2 'Applying strict permissions to Gogs install directory'
+			G_EXEC chmod 0700 /etc/gogs
+		fi
+
+		# frp: If server and client run on the same system, let the client retry to connect to the server, instead of exiting if the first attempt fails, aligned with fresh installs. The client often starts faster than the server, which can lead to the service hitting its start limit.
+		# - The setting needs to be at top level, hence before any table, so insert it at the top of the file.
+		if [[ -f '/etc/systemd/system/frps.service' && -f '/etc/systemd/system/frpc.service' && -f '/etc/frp/frpc.toml' ]] && ! grep -q '^[[:blank:]]*loginFailExit[[:blank:]=]' /etc/frp/frpc.toml
+		then
+			G_DIETPI-NOTIFY 2 'Applying loginFailExit = false to frp client config'
+			G_EXEC sed --follow-symlinks -i -e '1i\# Retry to connect to the server, instead of exiting if the first attempt fails' -e '1i\loginFailExit = false' /etc/frp/frpc.toml
+		fi
+
 		# rTorrent: Reinstall to move the RPC socket to /run/rtorrent, accessible by the new "rtorrent" group, and to apply systemd sandboxing
 		if grep -q '^[[:blank:]]*aSOFTWARE_INSTALL_STATE\[rtorrent\]=2' /boot/dietpi/.installed
 		then
 			# Remove the chmod command for the old socket, and the old socket itself, which rTorrent does not remove on stop
 			[[ -f '/mnt/dietpi_userdata/rtorrent/.rtorrent.rc' ]] && G_EXEC sed --follow-symlinks -i '\|^[[:blank:]]*execute\.nothrow[[:blank:]]*=[[:blank:]]*chmod,666,/mnt/dietpi_userdata/downloads/\.session/rpc\.socket[[:blank:]]*$|d' /mnt/dietpi_userdata/rtorrent/.rtorrent.rc
 			[[ -S '/mnt/dietpi_userdata/downloads/.session/rpc.socket' ]] && G_EXEC rm /mnt/dietpi_userdata/downloads/.session/rpc.socket
+
+			# rTorrent: Align config with fresh installs, compatible with rTorrent 0.16 on Forky
+			# - "schedule2" has been renamed to "schedule", which is an alias for "schedule2" on rTorrent 0.9.8.
+			# - "network.http.max_open.set" has been removed, and "network.max_open_sockets.set" requires values of at least 512.
+			if [[ -f '/mnt/dietpi_userdata/rtorrent/.rtorrent.rc' ]]
+			then
+				G_DIETPI-NOTIFY 2 'Updating rTorrent config for compatibility with rTorrent 0.16'
+				G_EXEC sed --follow-symlinks -i -E -e 's/^([[:blank:]]*)schedule2([[:blank:]=])/\1schedule\2/' -e '/^[[:blank:]]*network\.(http\.max_open|max_open_sockets)\.set[[:blank:]=]/d' /mnt/dietpi_userdata/rtorrent/.rtorrent.rc
+			fi
 
 			# Move the ruTorrent login file to /etc/rutorrent/htpasswd, and offer to set a new password, stored as yescrypt hash
 			if [[ -f '/etc/.rutorrent-htaccess' ]]
@@ -3277,6 +3317,8 @@ _EOF_
 					G_DIETPI-NOTIFY 1 'Unexpected format of /mnt/dietpi_userdata/node-red/settings.js. Please follow the guide to enable it manually: https://nodered.org/docs/user-guide/runtime/securing-node-red'
 				else
 					G_EXEC cp -a /mnt/dietpi_userdata/node-red/settings.js{,.bak}
+					# Apply mode 0600, aligned with fresh installs: the file contains the password hash, and the global software password is used for other software as well
+					G_EXEC chmod 0600 /mnt/dietpi_userdata/node-red/settings.js{,.bak}
 					G_EXEC sed --follow-symlinks -i '/^module\.exports[[:blank:]]*=[[:blank:]]*{/r /dev/stdin' /mnt/dietpi_userdata/node-red/settings.js << _EOF_
     // DietPi: Password protect the editor and admin API. The initial password is the global software password. To change it, generate a new hash via "node-red-admin hash-pw".
     // See: https://nodered.org/docs/user-guide/runtime/securing-node-red#editor--admin-api-security
@@ -3302,6 +3344,14 @@ _EOF_
 				unset -v hash
 			fi
 		fi
+
+		# Node-RED: Make the settings file and its backup accessible by the service user only, aligned with fresh installs. They can contain the password hash and other secrets.
+		for f in /mnt/dietpi_userdata/node-red/settings.js{,.bak}
+		do
+			[[ -f $f ]] || continue
+			G_DIETPI-NOTIFY 2 "Applying mode 0600 to $f"
+			G_EXEC chmod 0600 "$f"
+		done
 
 		# PaperMC: Make the config file, which contains the RCON password, accessible by the service user only, aligned with fresh installs
 		if [[ -f '/mnt/dietpi_userdata/papermc/server.properties' ]]
