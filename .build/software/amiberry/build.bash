@@ -106,9 +106,17 @@ NAME='amiberry'
 PRETTY='Amiberry'
 ORGA='BlitterStudio'
 DESC='Optimised Amiga emulator'
-version=$(curl -sSf "${header[@]}" "https://api.github.com/repos/$ORGA/$NAME/releases/latest" | grep -Po '"tag_name": *"\K[^"]+(?=")')
-[[ $version ]] || Error_Exit "No latest $PRETTY version found"
-version=${version#v}
+# - ARMv7: Amiberry v8.6.0 dropped support for 32-bit hosts: https://github.com/BlitterStudio/amiberry/pull/2624
+if (( $G_HW_ARCH == 2 ))
+then
+	version='8.5.0'
+	amiberry_flags+=('-USE_JIT=1' '-DUSE_PCEM=1')
+else
+	version=$(curl -sSf "${header[@]}" "https://api.github.com/repos/$ORGA/$NAME/releases/latest" | grep -Po '"tag_name": *"\K[^"]+(?=")')
+	[[ $version ]] || Error_Exit "No latest $PRETTY version found"
+	version=${version#v}
+	amiberry_flags+=('-DUSE_86BOX=1')
+fi
 G_DIETPI-NOTIFY 2 "Building $PRETTY version \e[33m$version"
 G_EXEC cd /tmp
 G_EXEC curl -sSfLO "https://github.com/$ORGA/$NAME/archive/v$version.tar.gz"
@@ -117,7 +125,7 @@ G_EXEC tar xf "v$version.tar.gz"
 G_EXEC rm "v$version.tar.gz"
 G_EXEC cd "$NAME-$version"
 # - Add SDL3 to rpath: BUNDLE_SDL=1
-G_EXEC_OUTPUT=1 G_EXEC cmake -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH='/tmp/deps' -DCMAKE_INSTALL_PREFIX='/usr' "${amiberry_flags[@]}" -DUSE_{GPIOD,DBUS,IPC_SOCKET}=0 -DUSE_{PCEM,VIDEOGRAB,MPG123,UAENET_PCAP,UAENET_TAP,LIBSERIALPORT,PORTMIDI,LIBENET,ZSTD,JIT}=1 -DWITH_LTO=1 -DBUNDLE_SDL=1
+G_EXEC_OUTPUT=1 G_EXEC cmake -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH='/tmp/deps' -DCMAKE_INSTALL_PREFIX='/usr' "${amiberry_flags[@]}" -DUSE_{GPIOD,DBUS,IPC_SOCKET}=0 -DUSE_{VIDEOGRAB,MPG123,UAENET_PCAP,UAENET_TAP,LIBSERIALPORT,PORTMIDI,LIBENET,ZSTD}=1 -DWITH_LTO=1 -DBUNDLE_SDL=1
 G_EXEC_OUTPUT=1 G_EXEC cmake --build build
 G_EXEC strip --remove-section=.comment --remove-section=.note "build/$NAME"
 
@@ -126,7 +134,10 @@ G_DIETPI-NOTIFY 2 "Building $PRETTY DEB package"
 G_EXEC cd /tmp
 DIR="${NAME}_$G_HW_ARCH_NAME"
 [[ -d $DIR ]] && G_EXEC rm -R "$DIR"
-G_EXEC mkdir -p "$DIR/"{DEBIAN,"mnt/dietpi_userdata/$NAME",lib/systemd/system}
+# - The ROMs dir is shipped to set it up for kickstart uploads via file servers with the "dietpi" group.
+G_EXEC mkdir -p "$DIR/"{DEBIAN,"mnt/dietpi_userdata/$NAME/ROMs",lib/systemd/system,"var/lib/$NAME"}
+# - Amiberry uses $XDG_CONFIG_HOME/$NAME and $XDG_DATA_HOME/$NAME. Link those to its home directory.
+G_EXEC ln -s "/mnt/dietpi_userdata/$NAME" "$DIR/var/lib/$NAME/$NAME"
 
 # - Copy files in place
 G_EXEC_OUTPUT=1 G_EXEC cmake --install "$NAME-$version/build" --prefix "$DIR/usr"
@@ -138,17 +149,18 @@ Description=$PRETTY Amiga Emulator (DietPi)
 Documentation=https://github.com/BlitterStudio/amiberry/wiki
 
 [Service]
+User=$NAME
 Environment=HOME=/mnt/dietpi_userdata/$NAME
-Environment=XDG_DATA_HOME=/mnt/dietpi_userdata
-Environment=XDG_CONFIG_HOME=/mnt/dietpi_userdata
+Environment=XDG_DATA_HOME=/var/lib/$NAME
+Environment=XDG_CONFIG_HOME=/var/lib/$NAME
 Environment=AMIBERRY_HOME_DIR=/mnt/dietpi_userdata/$NAME
 Environment=AMIBERRY_CONFIG_DIR=/mnt/dietpi_userdata/$NAME/conf
 WorkingDirectory=/mnt/dietpi_userdata/$NAME
 StandardInput=tty
 TTYPath=/dev/tty3
-ExecStartPre=/bin/chvt 3
+ExecStartPre=+/bin/chvt 3
 ExecStart=/usr/bin/$NAME
-ExecStopPost=/bin/chvt 1
+ExecStopPost=+/bin/chvt 1
 
 [Install]
 WantedBy=multi-user.target
@@ -170,6 +182,34 @@ then
 fi
 _EOF_
 
+# - postinst
+cat << _EOF_ > "$DIR/DEBIAN/postinst" || exit 1
+#!/bin/dash -e
+if [ -d '/run/systemd/system' ]
+then
+	# Grant access to graphics, audio and input devices, and the virtual terminal
+	groups=''
+	for group in audio input render tty video
+	do
+		getent group "\$group" > /dev/null && groups="\$groups,\$group"
+	done
+	groups=\${groups#,}
+
+	if getent passwd $NAME > /dev/null
+	then
+		echo 'Configuring $PRETTY service user "$NAME" ...'
+		usermod -aG "\$groups" -d /mnt/dietpi_userdata/$NAME -s /usr/sbin/nologin $NAME
+	else
+		echo 'Creating $PRETTY service user "$NAME" ...'
+		useradd -rMU -G "\$groups" -d /mnt/dietpi_userdata/$NAME -s /usr/sbin/nologin $NAME
+	fi
+
+	# Change the owner only, to keep the "dietpi" group of the ROMs dir, which allows uploads via file servers.
+	echo 'Setting up $PRETTY data dir "/mnt/dietpi_userdata/$NAME" ...'
+	find /mnt/dietpi_userdata/$NAME ! -user $NAME -exec chown -h $NAME {} +
+fi
+_EOF_
+
 # - prerm
 cat << _EOF_ > "$DIR/DEBIAN/prerm" || exit 1
 #!/bin/dash -e
@@ -184,10 +224,25 @@ _EOF_
 # - postrm
 cat << _EOF_ > "$DIR/DEBIAN/postrm" || exit 1
 #!/bin/dash -e
-if [ "\$1" = 'purge' ] && [ -d '/etc/systemd/system/$NAME.service.d' ]
+if [ "\$1" = 'purge' ]
 then
-	echo 'Removing $PRETTY systemd service overrides ...'
-	rm -Rv /etc/systemd/system/$NAME.service.d
+	if [ -d '/etc/systemd/system/$NAME.service.d' ]
+	then
+		echo 'Removing $PRETTY systemd service overrides ...'
+		rm -Rv /etc/systemd/system/$NAME.service.d
+	fi
+
+	if getent passwd $NAME > /dev/null
+	then
+		echo 'Removing $PRETTY service user "$NAME" ...'
+		userdel $NAME
+	fi
+
+	if getent group $NAME > /dev/null
+	then
+		echo 'Removing $PRETTY service group "$NAME" ...'
+		groupdel $NAME
+	fi
 fi
 _EOF_
 
@@ -232,7 +287,7 @@ G_CONFIG_INJECT 'Installed-Size: ' "Installed-Size: $(du -sk "$DIR" | mawk '{pri
 G_EXEC chown -R 0:0 "$DIR"
 G_EXEC find "$DIR" -type f -exec chmod 0644 {} +
 G_EXEC find "$DIR" -type d -exec chmod 0755 {} +
-G_EXEC chmod +x "$DIR/usr/bin/$NAME" "$DIR/DEBIAN/"{preinst,prerm,postrm}
+G_EXEC chmod +x "$DIR/usr/bin/$NAME" "$DIR/DEBIAN/"{preinst,postinst,prerm,postrm}
 
 # Build DEB package
 G_EXEC_OUTPUT=1 G_EXEC dpkg-deb -b "$DIR"

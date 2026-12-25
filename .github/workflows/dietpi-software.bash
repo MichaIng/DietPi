@@ -9,11 +9,9 @@ if [[ -f '/boot/dietpi/func/dietpi-globals' ]]
 then
 	. /boot/dietpi/func/dietpi-globals
 else
-	curl -sSf "https://raw.githubusercontent.com/${G_GITOWNER:=MichaIng}/DietPi/${G_GITBRANCH:=master}/dietpi/func/dietpi-globals" -o /tmp/dietpi-globals || { echo 'Failed to download DietPi-Globals, aborting ...'; exit 1; }
-	# shellcheck disable=SC1091
-	. /tmp/dietpi-globals
-	G_EXEC rm /tmp/dietpi-globals
-	export G_GITOWNER G_GITBRANCH G_HW_ARCH_NAME=$(uname -m)
+	# shellcheck disable=SC1090
+	. <(curl -sSf "https://raw.githubusercontent.com/${G_GITOWNER:-MichaIng}/DietPi/${G_GITBRANCH:-master}/dietpi/func/dietpi-globals") || { echo 'Failed to download DietPi-Globals, aborting ...'; exit 1; }
+	export G_GITOWNER G_GITBRANCH G_HW_ARCH_NAME=$(uname -m) G_HW_MODEL=20
 	read -r debian_version < /etc/debian_version
 	case $debian_version in
 		'12.'*|'bookworm/sid') G_DISTRO=7;;
@@ -116,7 +114,7 @@ Process_Software()
 			'adsbfeeder') aSERVICES[$i]='adsb-setup' aTCP[$i]='1099' SYSCALLS+=' add_key keyctl bpf'; (( $emulation )) || aSERVICES[$i]+=' adsb-docker';; # Container cannot start in QEMU-emulated container. Else, depending on container startup race condition, the Dozzle port can be 9999 (default) or 1094 (changed by internal setup step). I remains 1094 on subsequent restarts, and other ports join depending on manual init setup selections.
 			'airsonic') (( $emulation )) || aSERVICES[$i]='airsonic' aTCP[$i]='8080' aDELAY[$i]=60;; # Fails in QEMU-emulated containers, probably due to missing device access
 			'alsa') aCOMMANDS[$i]='aplay -l';;
-			'amiberry') (( $arch == 1 )) && aCOMMANDS[$i]='/mnt/dietpi_userdata/amiberry/amiberry -h | grep '\''^\$VER: Amiberry '\' || aCOMMANDS[$i]='amiberry -h | grep '\''^\$VER: Amiberry '\';;
+			'amiberry') (( $arch == 1 )) && aCOMMANDS[$i]='/opt/amiberry/amiberry -h | grep '\''^\$VER: Amiberry '\' || aCOMMANDS[$i]='amiberry -h | grep '\''^\$VER: Amiberry '\';;
 			'amiberrylite') aCOMMANDS[$i]='amiberry-lite -h | grep '\''^\$VER: Amiberry-Lite '\';;
 			'apache') aSERVICES[$i]='apache2' aTCP[$i]='80';;
 			'aria2') aSERVICES[$i]='aria2' aTCP[$i]='6800';; # aTCP[$i]+=' 6881-6999';; # Listens on random port
@@ -169,7 +167,6 @@ Process_Software()
 			'icecast') aSERVICES[$i]='icecast2' aTCP[$i]='8000' aCOMMANDS[$i]='darkice -h | grep '\''^DarkIce'\';; # darkice service cannot start on GitHub runner as it requires a hardware capture device, and those runners do not provide the dummy audio kernel module
 			'immich') aSERVICES[$i]='immich' aTCP[$i]='2283';;
 			'immichml') aSERVICES[$i]='immich-ml' aTCP[$i]='3003';;
-			'paperlessngx') aSERVICES[$i]='paperless-webserver paperless-consumer paperless-task-queue paperless-scheduler' aTCP[$i]='8010';;
 			'influxdb') aSERVICES[$i]='influxdb' aTCP[$i]='8086 8088';;
 			'jackett') aSERVICES[$i]='jackett' aTCP[$i]='9117';;
 			'javajdk') aCOMMANDS[$i]='javac -version';;
@@ -207,6 +204,7 @@ Process_Software()
 			'netdata') aSERVICES[$i]='netdata' aTCP[$i]='19999';;
 			'nextcloud') aCOMMANDS[$i]='sudo -u www-data php /var/www/nextcloud/occ status && curl -sSf '\''http://127.0.0.1/nextcloud/status.php'\'' && echo';;
 			'nextcloudtalk') aSERVICES[$i]='coturn' aTCP[$i]=3478 aUDP[$i]=3478;;
+			'nextexplorer') aSERVICES[$i]='nextexplorer' aTCP[$i]='5173' aCOMMANDS[$i]='curl -sSf '\''http://127.0.0.1:5173/healthz'\'' | grep '\''"status":"ok"'\';;
 			'nfsclient') aCOMMANDS[$i]='mount.nfs -V';;
 			'nfsserver') aSERVICES[$i]='nfs-kernel-server' aTCP[$i]='2049';;
 			'nginx') aSERVICES[$i]='nginx' aTCP[$i]='80';;
@@ -222,6 +220,7 @@ Process_Software()
 			'opensshserver') aSERVICES[$i]='ssh' aTCP[$i]='22';;
 			'opentyrian') aCOMMANDS[$i]='/usr/games/opentyrian/opentyrian -h';;
 			'openvpn') aCOMMANDS[$i]='openvpn --version';; # aSERVICES[$i]='openvpn' aUDP[$i]='1194' GitHub Actions runners do not support the TUN module
+			'paperlessngx') aSERVICES[$i]='paperless-webserver paperless-consumer paperless-task-queue paperless-scheduler' aTCP[$i]='8010';;
 			'papermc') aSERVICES[$i]='papermc' aTCP[$i]='25565 25575' aDELAY[$i]=60; (( $emulation )) && aDELAY[$i]=900;;
 			'php') case $DISTRO in
 				'bookworm') aSERVICES[$i]='php8.2-fpm';;
@@ -257,6 +256,8 @@ Process_Software()
 			'sambaclient') aCOMMANDS[$i]='smbclient -V';;
 			'sambaserver') aSERVICES[$i]='smbd' aTCP[$i]='139 445' aUDP[$i]='137 138';;
 			'scrypted') aSERVICES[$i]='scrypted' aTCP[$i]='10443 11080 10081';; # ports: https (secure), http (insecure), debug
+			'searxng') aSERVICES[$i]='searxng' aTCP[$i]='8889' aCOMMANDS[$i]='curl -sSf '\''http://127.0.0.1:8889/config'\'' | grep -o '\''"version":"20[0-9.+a-f]*"'\'; (( $emulation )) && aDELAY[$i]=30;;
+			'sftpserver') aCOMMANDS[$i]='/usr/lib/sftp-server -h 2>&1 | grep '\''^usage:'\';;
 			'shairportsync') aSERVICES[$i]='shairport-sync' aTCP[$i]='5000';; # AirPlay 2 would be TCP port 7000
 			'snapcastclient') aSERVICES[$i]='snapclient';;
 			'snapcastserver') aSERVICES[$i]='snapserver' aTCP[$i]='1704 1780';;
@@ -274,6 +275,7 @@ Process_Software()
 			'torhotspot') aSERVICES[$i]='tor' aTCP[$i]='9040' aUDP[$i]='53';;
 			'torrelay') aSERVICES[$i]='tor' aTCP[$i]='80 443 9051';;
 			'transmission') aSERVICES[$i]='transmission-daemon' aTCP[$i]='9091 51413' aUDP[$i]='51413';;
+			'tvheadend') aSERVICES[$i]='tvheadend' aTCP[$i]='9981 9982';;
 			'ubooquity') aSERVICES[$i]='ubooquity' aTCP[$i]='2038 2039'; (( $emulation )) && aDELAY[$i]=60;;
 			'unbound') aSERVICES[$i]='unbound' aUDP[$i]='53' aTCP[$i]='53'; [[ ${aSERVICES[adguardhome]} ]] && aUDP[$i]='5335' aTCP[$i]='5335';; # Uses port 5335 if Pi-hole or AdGuard Home is installed
 			'unrar') aCOMMANDS[$i]='unrar -V';;
@@ -287,7 +289,7 @@ Process_Software()
 			'webiopi') aSERVICES[$i]='webiopi' aTCP[$i]='8002';;
 			'webmin') aSERVICES[$i]='webmin' aTCP[$i]='10000';;
 			'whodb') aSERVICES[$i]='whodb' aTCP[$i]='8091';;
-			'wifihotspot') aCOMMANDS[$i]='iptables -V' aSERVICES[$i]='isc-dhcp-server' aUDP[$i]='67';; # aSERVICES[$i]='hostapd' fails without actual WiFi interface
+			'wifihotspot') aCOMMANDS[$i]='iptables -V' aSERVICES[$i]='udhcpd' aUDP[$i]='67';; # aSERVICES[$i]='hostapd' fails without actual WiFi interface
 			'wireguard') aCOMMANDS[$i]='wg' aSERVICES[$i]='wg-quick@wg0' aUDP[$i]='51820' CAPABILITIES+=',CAP_NET_ADMIN';;
 			'wiringpi') aCOMMANDS[$i]='gpio -v | grep '\''gpio version'\';;
 			'x11') aCOMMANDS[$i]='X -version';;
@@ -299,6 +301,7 @@ Process_Software()
 			'ytdlp') aCOMMANDS[$i]='yt-dlp --version';;
 			'yuvomi') aSERVICES[$i]='yuvomi' aTCP[$i]='3004'; (( $emulation )) && aDELAY[$i]=60;;
 			'zerotier') aSERVICES[$i]='zerotier-one' aTCP[$i]='9993';;
+			'zigbee2mqtt') aSERVICES[$i]='zigbee2mqtt' aTCP[$i]='8092' aCOMMANDS[$i]='curl -sSf '\''http://127.0.0.1:8092/data'\'' | grep -o '\''"page":"form"'\'; (( $emulation )) && aDELAY[$i]=30;; # Without adapter, the onboarding page is served
 			# Software titles without further tests
 			# - Software which requires interactive input
 			'microblogpub') :;; # aSERVICES[i]='microblog-pub' aTCP[i]='8007' Service enters a CPU-intense internal error loop until it has been configured interactively via "microblog-pub configure", hence it is not enabled and started anymore after install but instead as part of "microblog-pub configure"
@@ -327,7 +330,7 @@ do
 		'alloguifull') Process_Software squeezelite shairportsync netdata mariadb php sambaserver roonbridge naadaemon mpd ompd avahidaemon allogui gmediarender webserver;;
 		'nextcloud'|'nextcloudtalk') Process_Software mariadb php redis webserver;;
 		'javajdk'|'ubooquity'|'yacy'|'nukkit'|'komga'|'papermc'|'openhab') Process_Software javajre;;
-		'nodered'|'uptimekuma'|'scrypted'|'yuvomi') Process_Software nodejs;;
+		'nodered'|'uptimekuma'|'scrypted'|'yuvomi'|'zigbee2mqtt') Process_Software nodejs;;
 		'mineos'|'blynkserver') Process_Software nodejs javajre;;
 		'ympd'|'mympd'|'cava') Process_Software mpd;;
 		'ompd') Process_Software mariadb php mpd webserver;;
@@ -343,6 +346,7 @@ do
 		'vaultwarden') Process_Software sqlite;;
 		'immich') Process_Software ffmpeg nodejs redis postgresql;;
 		'paperlessngx') Process_Software redis python3;;
+		'searxng') Process_Software python3;;
 		'virtualhere'|'cups') Process_Software avahidaemon;;
 		'lasp') Process_Software apache sqlite php;;
 		'lamp') Process_Software apache mariadb php;;
@@ -506,7 +510,7 @@ then
 	# PrivateUsers causes "Failed to set up user namespacing"
 	# ProtectHome/ProtectSystem/PrivateTmp/... cause "Failed to set up mount namespacing: Invalid argument": https://github.com/systemd/systemd/issues/39951
 	# shellcheck disable=SC2068
-	for i in ${aSERVICES[@]}
+	for i in 'systemd-logind' 'dietpi-motd' ${aSERVICES[@]}
 	do
 		G_EXEC mkdir "rootfs/etc/systemd/system/$i.service.d"
 		G_EXEC eval "echo -e '[Service]\nPrivateUsers=0\nProtectSystem=0\nProtectHome=0\nPrivateTmp=0\nPrivateDevices=0\nProtectKernelModules=0\nProtectControlGroups=0\nProtectKernelTunables=0\nProtectKernelLogs=0\nReadWritePaths=\nProtectProc=default\nProcSubset=all\nNoExecPaths=\nExecPaths=\nInaccessiblePaths=' > 'rootfs/etc/systemd/system/$i.service.d/zz-dietpi-no-namespacing.conf'"
@@ -538,8 +542,7 @@ fi
 # WiFi Hotspot
 if (( ${aINSTALL[wifihotspot]} ))
 then
-	# Use the host's default route interface and subnet for DHCP server and in case Tor to start
-	G_EXEC sed --follow-symlinks -i "/# Start DietPi-Software/i\sed -i '/INTERFACESv4/s/\$wifi_iface/$(G_GET_NET iface)/' /boot/dietpi/dietpi-software" rootfs/boot/dietpi/dietpi-login
+	# Use the host's IP address for Tor to start. The WiFi hotspot itself cannot be set up without WiFi interface.
 	G_EXEC sed --follow-symlinks -i "/# Start DietPi-Software/i\sed -i 's/192\.168\.42\.1/$(G_GET_NET ip)/' /boot/dietpi/dietpi-software" rootfs/boot/dietpi/dietpi-login
 	G_EXEC sed --follow-symlinks -i "/# Start DietPi-Software/i\sed -i 's/192\.168\.42\./$(G_GET_NET ip | sed 's/[0-9]*$//')/g' /boot/dietpi/dietpi-software" rootfs/boot/dietpi/dietpi-login
 fi
@@ -641,10 +644,10 @@ done
 
 # Success flag and shutdown
 # shellcheck disable=SC2016
-G_EXEC eval 'echo '\''[ $exit_code = 0 ] && > /success || { journalctl -n 50; ss -tulpn; df -h; free -h; }; systemctl start poweroff.target; exit "$exit_code"'\'' >> rootfs/boot/Automation_Custom_Script.sh'
+G_EXEC eval 'echo '\''[ $exit_code = 0 ] && > /success || { journalctl -n 50; ss -tulpn; df -h; free -h; }; systemctl --job-mode=replace-irreversibly start poweroff.target; exit "$exit_code"'\'' >> rootfs/boot/Automation_Custom_Script.sh'
 
 # Shutdown as well on failures before the custom script is executed
-G_EXEC sed --follow-symlinks -i 's|Prompt_on_Failure$|{ journalctl -n 50; ss -tulpn; df -h; free -h; systemctl start poweroff.target; exit 1; }|' rootfs/boot/dietpi/dietpi-login
+G_EXEC sed --follow-symlinks -i 's|Prompt_on_Failure$|{ journalctl -n 50; ss -tulpn; df -h; free -h; systemctl --job-mode=replace-irreversibly start poweroff.target; exit 1; }|' rootfs/boot/dietpi/dietpi-login
 
 ##########################################
 # Boot container
