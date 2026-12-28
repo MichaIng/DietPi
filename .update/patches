@@ -23,9 +23,12 @@ export G_SERVICE_CONTROL=0
 # shellcheck disable=SC2034
 [[ $G_HW_MODEL == [2-9] && $G_HW_ARCH == 3 && $(dpkg --print-architecture) == 'armhf' ]] && G_HW_ARCH=2 G_HW_ARCH_NAME='armv7l'
 
+# Config files which are symlinks not owned by root, and have been warned about already
+aCONFIG_SYMLINKS=()
+
 # Restrict permissions of a config file, located in a directory which is owned by a service user
 # - The mode is changed as this user, and the owner only if the file is owned by this user. Files owned by anyone else are left untouched.
-# - Symlinks not owned by root are skipped with a warning.
+# - Symlinks not owned by root are skipped with a warning, which is shown once per file.
 # $1: File path
 # $2: Service user
 # $3: File mode
@@ -36,6 +39,8 @@ Restrict_Config_File()
 	[[ -f $file ]] || return 0
 	if [[ -L $file && $(stat -c '%u' "$file") != 0 ]]
 	then
+		[[ " ${aCONFIG_SYMLINKS[*]} " == *" $file "* ]] && return 0
+		aCONFIG_SYMLINKS+=("$file")
 		G_WHIP_MSG "[WARNING] Unexpected symlink
 \n$file is a symlink which is not owned by root. Only symlinks owned by root are trusted here, hence the permissions of the linked file have not been changed.
 \nIf you created this symlink, please apply root ownership to it, and check the permissions of the linked file:
@@ -3436,6 +3441,39 @@ _EOF_
 	then
 		G_DIETPI-NOTIFY 2 'Applying irreversible shutdown to Audiophonics Pi-SPC power button script'
 		G_EXEC sed --follow-symlinks -i 's/^systemctl start poweroff\.target$/systemctl --job-mode=replace-irreversibly start poweroff.target/' /var/lib/dietpi/dietpi-software/installed/pi-spc/sds.sh
+	fi
+}
+
+Patch_10_11()
+{
+	# Software updates, migrations and patches
+	if [[ -f '/boot/dietpi/.installed' ]]
+	then
+		# Recheck config files changed by the v10.10 update. If one is a symlink not owned by root, the linked file may have been changed instead.
+		local i file user mode owner target text
+		for i in '/var/www/wordpress/wp-config.php www-data 0640 0:www-data' '/mnt/dietpi_userdata/node-red/settings.js nodered 0600' '/mnt/dietpi_userdata/node-red/settings.js.bak nodered 0600' '/mnt/dietpi_userdata/papermc/server.properties papermc 0600' '/mnt/dietpi_userdata/deluge/.config/deluge/web.conf debian-deluged 0600' '/mnt/dietpi_userdata/deluge/.config/deluge/web.conf.bak debian-deluged 0600'
+		do
+			read -r file user mode owner <<< "$i"
+			# Skip the special handling if the v10.10 patch has been applied in this run, which does not change linked files anymore, or if the linked file has different permissions
+			if [[ " ${aCONFIG_SYMLINKS[*]} " == *" $file "* || ! -L $file || ! -f $file || $(stat -c '%u' "$file") == 0 || $(stat -Lc '0%a' "$file") != "$mode" ]] || [[ $owner && $(stat -Lc '%u:%G' "$file") != "$owner" ]]
+			then
+				Restrict_Config_File "$file" "$user" "$mode" "$owner"
+				continue
+			fi
+			target=$(readlink -f "$file")
+			target=${target//[^[:alnum:]\/._-]/?}
+			text="its mode to $mode"
+			[[ $owner ]] && text="its owner to $owner and $text"
+			# The v10.10 update created this backup when password protection was enabled
+			[[ $file == *'/settings.js.bak' ]] && text+=", and may have overwritten it with the Node-RED settings, owned by \"$user\""
+			G_WHIP_MSG "[WARNING] Unexpected symlink
+\n$file is a symlink which is not owned by root. It points to:
+- $target
+\nThe DietPi v10.10 update, or a reinstall of the related software, may have changed $text.
+\nIf you created this symlink, please apply root ownership to it:
+- chown -h 0:0 $file
+\nIf you do not know where it comes from, please check and restore the content, owner and mode of the linked file, remove the symlink, change all passwords and keys the linked file contains, and check your system for other unexpected changes."
+		done
 	fi
 }
 
