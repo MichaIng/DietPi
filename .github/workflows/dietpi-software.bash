@@ -224,7 +224,8 @@ Process_Software()
 			'papermc') aSERVICES[$i]='papermc' aTCP[$i]='25565 25575' aDELAY[$i]=60; (( $emulation )) && aDELAY[$i]=900;;
 			'php') case $DISTRO in
 				'bookworm') aSERVICES[$i]='php8.2-fpm';;
-				*) aSERVICES[$i]='php8.4-fpm';;
+				'trixie') aSERVICES[$i]='php8.4-fpm';;
+				*) aSERVICES[$i]='php8.6-fpm';;
 			esac;;
 			'pihole') aSERVICES[$i]='pihole-FTL' aUDP[$i]='53';;
 			'plex') aSERVICES[$i]='plexmediaserver' aTCP[$i]='32400';;
