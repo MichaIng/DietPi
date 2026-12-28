@@ -2,6 +2,7 @@
 {
 . /boot/dietpi/func/dietpi-globals
 grep -q '^ID=raspbian' /etc/os-release && G_HW_ARCH_NAME='armv6l'
+Error_Exit(){ G_DIETPI-NOTIFY 1 "$1, aborting ..."; exit 1; }
 
 # Build deps
 G_AGUP
@@ -12,14 +13,13 @@ adeps=('libc6' 'libmad0' 'libvorbisfile3' 'libsoxr0' 'libfaad2' 'libopus0')
 case $G_DISTRO in
 	7) adeps+=('libasound2' 'libflac12' 'libmpg123-0' 'libavformat59' 'liblirc-client0' 'libssl3');;
 	8) adeps+=('libasound2t64' 'libflac14' 'libmpg123-0t64' 'libavformat61' 'liblirc-client0t64' 'libssl3t64');;
-	9) adeps+=('libasound2t64' 'libflac14' 'libmpg123-0t64' 'liblirc-client0t64' 'libssl3t64'); [[ $G_HW_ARCH_NAME == 'armv6l' ]] && adeps+=('libavformat62') || adeps+=('libavformat63');;
-	*) G_DIETPI-NOTIFY 1 "Unsupported distro version: $G_DISTRO_NAME (ID=$G_DISTRO)"; exit 1;;
+	9) adeps+=('libasound2t64' 'libflac14' 'libmpg123-0t64' 'libavformat63' 'liblirc-client0t64' 'libssl3t64');;
+	*) Error_Exit "Unsupported distro version: $G_DISTRO_NAME (ID=$G_DISTRO)";;
 esac
 for i in "${adeps[@]}"
 do
 	dpkg-query -s "$i" &> /dev/null && continue
-	G_DIETPI-NOTIFY 1 "Expected dependency package was not installed: $i"
-	exit 1
+	Error_Exit "Expected dependency package was not installed: $i"
 done
 
 G_DIETPI-NOTIFY 2 'Downloading source code ...'
