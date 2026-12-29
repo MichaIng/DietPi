@@ -197,7 +197,7 @@ esac
 case $root_size in
 	'container') root_size=400;;
 	'sun60iw2') root_size=600;;
-	'mesons7d') root_size=600;;
+	'mesons7d') root_size=600; (( $DISTRO > 8 )) && ((root_size+=50));;
 	'riscv') root_size=650; (( $DISTRO > 8 )) && ((root_size+=200));;
 	'meson') root_size=650; (( $DISTRO > 7 && ! $boot_size )) && ((root_size+=50));;
 	'rockchip') root_size=700;;
@@ -522,6 +522,15 @@ then
 		G_EXEC mkdir "${i/lib/etc}.d"
 		G_EXEC eval "echo -e '[Service]\nImportCredential=\nLoadCredential=' > '${i/lib/etc}.d/dietpi-no-credentials.conf'"
 	done
+
+	# PrivateUsers causes "Failed to set up user namespacing"
+	# ProtectHome/ProtectSystem/PrivateTmp/... cause "Failed to set up mount namespacing: Invalid argument": https://github.com/systemd/systemd/issues/39951
+	# shellcheck disable=SC2041
+	for i in 'dietpi-motd'
+	do
+		G_EXEC mkdir "rootfs/etc/systemd/system/$i.service.d"
+		G_EXEC eval "echo -e '[Service]\nPrivateUsers=0\nProtectSystem=0\nProtectHome=0\nPrivateTmp=0\nPrivateDevices=0\nProtectKernelModules=0\nProtectControlGroups=0\nProtectKernelTunables=0\nProtectKernelLogs=0\nReadWritePaths=\nProtectProc=default\nProcSubset=all\nNoExecPaths=\nExecPaths=\nInaccessiblePaths=' > 'rootfs/etc/systemd/system/$i.service.d/zz-dietpi-no-namespacing.conf'"
+	done
 fi
 
 # Enforce target ARM arch in containers with newer host/emulated ARM version
@@ -587,12 +596,20 @@ systemd-nspawn -bD rootfs "${abind[@]}" || { G_DIETPI-NOTIFY 1 'systemd-nspawn f
 
 # Undo workarounds
 [[ -f 'rootfs/usr/local/bin/uname' ]] && G_EXEC rm rootfs/usr/local/bin/uname
-for i in rootfs/etc/systemd/system/*.service.d/dietpi-no-credentials.conf
-do
-	[[ $i == 'rootfs/etc/systemd/system/*.service.d/dietpi-no-credentials.conf' ]] && break
-	G_EXEC rm "$i"
-	G_EXEC rmdir --ignore-fail-on-non-empty "${i%/dietpi-no-credentials.conf}"
-done
+if (( $emulation ))
+then
+	for i in rootfs/etc/systemd/system/*.service.d/dietpi-no-credentials.conf
+	do
+		G_EXEC rm "$i"
+		G_EXEC rmdir --ignore-fail-on-non-empty "${i%/dietpi-no-credentials.conf}"
+	done
+	# shellcheck disable=SC2041
+	for i in 'dietpi-motd'
+	do
+		G_EXEC rm "rootfs/etc/systemd/system/$i.service.d/zz-dietpi-no-namespacing.conf"
+		G_EXEC rmdir "rootfs/etc/systemd/system/$i.service.d"
+	done
+fi
 
 [[ -f 'rootfs/success' ]] || { G_DIETPI-NOTIFY 1 'The container setup did not finish successfully, aborting ...'; journalctl -n 25; ss -tlpn; df -h; free -h; exit 1; }
 G_EXEC rm rootfs/success
@@ -724,6 +741,15 @@ then
 		G_EXEC mount "${FP_LOOP}p1" rootfs
 	fi
 
+	# During install only: Force tmpfs lists + archives
+	cat << '_EOF_' > rootfs/etc/apt/apt.conf.d/98dietpi-build || exit 1
+Dir::Cache "/tmp/apt";
+Dir::Cache::archives "/tmp/apt/archives";
+Dir::State "/tmp/apt";
+Dir::State::extended_states "/var/lib/apt/extended_states";
+Dir::State::status "/var/lib/dpkg/status";
+Dir::Cache::pkgcache "";
+_EOF_
 	# Install Allo GUI via automated first run setup right here
 	G_CONFIG_INJECT 'AUTO_SETUP_AUTOMATED=' 'AUTO_SETUP_AUTOMATED=1' rootfs/boot/dietpi.txt
 	# Workarounds for QEMU-emulated containers
@@ -736,6 +762,15 @@ then
 			grep -Eq '^(Import|Load)Credential=' "$i" || continue
 			G_EXEC mkdir "${i/lib/etc}.d"
 			G_EXEC eval "echo -e '[Service]\nImportCredential=\nLoadCredential=' > '${i/lib/etc}.d/dietpi-no-credentials.conf'"
+		done
+
+		# PrivateUsers causes "Failed to set up user namespacing"
+		# ProtectHome/ProtectSystem/PrivateTmp/... cause "Failed to set up mount namespacing: Invalid argument": https://github.com/systemd/systemd/issues/39951
+		# shellcheck disable=SC2041
+		for i in 'dietpi-motd'
+		do
+			G_EXEC mkdir "rootfs/etc/systemd/system/$i.service.d"
+			G_EXEC eval "echo -e '[Service]\nPrivateUsers=0\nProtectSystem=0\nProtectHome=0\nPrivateTmp=0\nPrivateDevices=0\nProtectKernelModules=0\nProtectControlGroups=0\nProtectKernelTunables=0\nProtectKernelLogs=0\nReadWritePaths=\nProtectProc=default\nProcSubset=all\nNoExecPaths=\nExecPaths=\nInaccessiblePaths=' > 'rootfs/etc/systemd/system/$i.service.d/zz-dietpi-no-namespacing.conf'"
 		done
 	fi
 	G_CONFIG_INJECT 'AUTO_SETUP_INSTALL_SOFTWARE_ID=' 'AUTO_SETUP_INSTALL_SOFTWARE_ID=alloguifull' rootfs/boot/dietpi.txt
@@ -801,7 +836,7 @@ G_EXEC chmod 0750 /var/lib/dietpi/logs/dietpi-ramlog_store/samba
 (( $G_DISTRO < 8 )) && G_EXEC mkdir -m 2750 /var/lib/dietpi/logs/dietpi-ramlog_store/netdata && G_EXEC chown netdata /var/lib/dietpi/logs/dietpi-ramlog_store/netdata
 
 # Remove automation scripts and workarounds
-G_EXEC rm /etc/bashrc.d/00-dietpi-build.sh /boot/Automation_Custom_Script.sh
+G_EXEC rm /etc/bashrc.d/00-dietpi-build.sh /boot/Automation_Custom_Script.sh /etc/apt/apt.conf.d/98dietpi-build
 
 > /success
 systemctl --job-mode=replace-irreversibly start poweroff.target
@@ -820,12 +855,21 @@ _EOF_
 
 	# Undo workarounds
 	[[ -f 'rootfs/usr/local/bin/uname' ]] && G_EXEC rm rootfs/usr/local/bin/uname
-	for i in rootfs/etc/systemd/system/*.service.d/dietpi-no-credentials.conf
-	do
-		[[ $i == 'rootfs/etc/systemd/system/*.service.d/dietpi-no-credentials.conf' ]] && break
-		G_EXEC rm "$i"
-		G_EXEC rmdir --ignore-fail-on-non-empty "${i%/dietpi-no-credentials.conf}"
-	done
+	if (( $emulation ))
+	then
+		for i in rootfs/etc/systemd/system/*.service.d/dietpi-no-credentials.conf
+		do
+			G_EXEC rm "$i"
+			G_EXEC rmdir --ignore-fail-on-non-empty "${i%/dietpi-no-credentials.conf}"
+		done
+		# shellcheck disable=SC2041
+		for i in 'dietpi-motd'
+		do
+			G_EXEC rm "rootfs/etc/systemd/system/$i.service.d/zz-dietpi-no-namespacing.conf"
+			G_EXEC rmdir "rootfs/etc/systemd/system/$i.service.d"
+		done
+	fi
+
 	G_EXEC sed --follow-symlinks -i 's|{ journalctl -n 50; ss -tulpn; df -h; free -h; systemctl --job-mode=replace-irreversibly start poweroff.target; }|Prompt_on_Failure|' rootfs/boot/dietpi/dietpi-login
 
 	G_EXEC umount -R rootfs

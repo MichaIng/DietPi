@@ -202,7 +202,8 @@ Names are accepted as well, e.g. "Node-RED". Legacy numeric IDs are still suppor
 	# PHP version
 	case $G_DISTRO in
 		7) PHP_VERSION='8.2';;
-		*) PHP_VERSION='8.4';;
+		8) PHP_VERSION='8.4';;
+		*) PHP_VERSION='8.6';;
 	esac
 
 	# Available for [$software_id,$G_*] 2D array
@@ -7602,7 +7603,11 @@ _EOF_
 			Download_Install 'https://wordpress.org/latest.tar.gz' /var/www
 
 			# Permissions
+			# - If the config file is a symlink owned by root, preserve its ownership.
+			local link_owner=
+			[[ -L '/var/www/wordpress/wp-config.php' ]] && link_owner=$(stat -c '%u' /var/www/wordpress/wp-config.php)
 			G_EXEC chown -R www-data:www-data /var/www/wordpress
+			[[ $link_owner == 0 ]] && G_EXEC chown -h 0:0 /var/www/wordpress/wp-config.php
 
 			# Fresh install: Create MariaDB database with random password, and pre-create config file with strict permissions, so that the web installer skips the database setup
 			# - If only one of both exists, it may be intentional, e.g. a different database server or a partial restore, hence leave it to the admin.
@@ -7640,11 +7645,20 @@ if ( ! defined( 'ABSPATH' ) ) {
 
 require_once ABSPATH . 'wp-settings.php';
 _EOF_
-			# Reinstall: Apply strict permissions to existing config file
-			elif [[ -f '/var/www/wordpress/wp-config.php' ]]
+			# Reinstall: If the existing config file is a symlink not owned by root, do not change the linked file
+			elif [[ -f '/var/www/wordpress/wp-config.php' && $link_owner && $link_owner != 0 ]]
 			then
-				G_EXEC chown root:www-data /var/www/wordpress/wp-config.php
-				G_EXEC chmod 0640 /var/www/wordpress/wp-config.php
+				G_WHIP_MSG '[WARNING] Unexpected symlink
+\n/var/www/wordpress/wp-config.php is a symlink which is not owned by root. Only symlinks owned by root are trusted here, hence the permissions of the linked file have not been changed.
+\nIf you created this symlink, please apply root ownership to it, and check the permissions of the linked file:
+- chown -h 0:0 /var/www/wordpress/wp-config.php
+\nIf you do not know where it comes from, please check where it points to, and your system for other unexpected changes.'
+
+			# Reinstall: Apply strict permissions to existing config file: change the mode as "www-data" user, and the owner only if the file is owned by this user
+			elif [[ -f '/var/www/wordpress/wp-config.php' && $(stat -Lc '%U' /var/www/wordpress/wp-config.php) == 'www-data' ]]
+			then
+				G_EXEC setpriv --re{u,g}id='www-data' --clear-groups --reset-env -- chmod 0640 /var/www/wordpress/wp-config.php
+				G_EXEC chown --from=www-data 0:www-data /var/www/wordpress/wp-config.php
 			fi
 		fi
 
