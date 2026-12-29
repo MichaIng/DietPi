@@ -23,6 +23,38 @@ export G_SERVICE_CONTROL=0
 # shellcheck disable=SC2034
 [[ $G_HW_MODEL == [2-9] && $G_HW_ARCH == 3 && $(dpkg --print-architecture) == 'armhf' ]] && G_HW_ARCH=2 G_HW_ARCH_NAME='armv7l'
 
+# Config files which are symlinks not owned by root, and have been warned about already
+aCONFIG_SYMLINKS=()
+
+# Restrict permissions of a config file, located in a directory which is owned by a service user
+# - The mode is changed as this user, and the owner only if the file is owned by this user. Files owned by anyone else are left untouched.
+# - Symlinks not owned by root are skipped with a warning, which is shown once per file.
+# $1: File path
+# $2: Service user
+# $3: File mode
+# $4: New file owner (optional)
+Restrict_Config_File()
+{
+	local file=$1 user=$2 mode=$3 owner=$4
+	[[ -f $file ]] || return 0
+	if [[ -L $file && $(stat -c '%u' "$file") != 0 ]]
+	then
+		[[ " ${aCONFIG_SYMLINKS[*]} " == *" $file "* ]] && return 0
+		aCONFIG_SYMLINKS+=("$file")
+		G_WHIP_MSG "[WARNING] Unexpected symlink
+\n$file is a symlink which is not owned by root. Only symlinks owned by root are trusted here, hence the permissions of the linked file have not been changed.
+\nIf you created this symlink, please apply root ownership to it, and check the permissions of the linked file:
+- chown -h 0:0 $file
+\nIf you do not know where it comes from, please check where it points to, and your system for other unexpected changes."
+		return 0
+	fi
+	[[ $(stat -Lc '%U' "$file") == "$user" ]] || return 0
+	G_DIETPI-NOTIFY 2 "Applying strict permissions to $file"
+	G_EXEC setpriv --reuid="$user" --regid="$(id -g "$user")" --init-groups --reset-env -- chmod "$mode" "$file"
+	[[ $owner ]] && G_EXEC chown --from="$user" "$owner" "$file"
+	return 0
+}
+
 # Version-based incremental patches
 Patch_8_0()
 {
@@ -3206,12 +3238,7 @@ _EOF_
 		fi
 
 		# WordPress: Apply strict permissions to the config file, aligned with fresh installs. The web installer applies mode 0666.
-		if [[ -f '/var/www/wordpress/wp-config.php' ]]
-		then
-			G_DIETPI-NOTIFY 2 'Applying strict permissions to WordPress config file'
-			G_EXEC chown root:www-data /var/www/wordpress/wp-config.php
-			G_EXEC chmod 0640 /var/www/wordpress/wp-config.php
-		fi
+		Restrict_Config_File /var/www/wordpress/wp-config.php www-data 0640 0:www-data
 
 		# Baïkal: Make config and data directories accessible by PHP only, aligned with fresh installs
 		for dir in /var/www/baikal/{Specific,config}
@@ -3316,7 +3343,7 @@ _EOF_
 				hash=${hash#Password: }
 
 				# Create the settings file from the upstream template, if Node-RED has not been started yet
-				[[ -f '/mnt/dietpi_userdata/node-red/settings.js' ]] || G_EXEC install -o nodered -g nodered -m 0600 /mnt/dietpi_userdata/node-red/node_modules/node-red/settings.js /mnt/dietpi_userdata/node-red/settings.js
+				[[ -f '/mnt/dietpi_userdata/node-red/settings.js' ]] || G_EXEC setpriv --re{u,g}id='nodered' --clear-groups --reset-env -- install -m 0600 /mnt/dietpi_userdata/node-red/node_modules/node-red/settings.js /mnt/dietpi_userdata/node-red/settings.js
 
 				# shellcheck disable=SC2016
 				if [[ $hash != '$2'[aby]'$'* ]]
@@ -3327,9 +3354,12 @@ _EOF_
 				then
 					G_DIETPI-NOTIFY 1 'Unexpected format of /mnt/dietpi_userdata/node-red/settings.js. Please follow the guide to enable it manually: https://nodered.org/docs/user-guide/runtime/securing-node-red'
 				else
-					G_EXEC cp -a /mnt/dietpi_userdata/node-red/settings.js{,.bak}
+					G_EXEC cp -a --remove-destination /mnt/dietpi_userdata/node-red/settings.js{,.bak}
 					# Apply mode 0600, aligned with fresh installs: the file contains the password hash, and the global software password is used for other software as well
-					G_EXEC chmod 0600 /mnt/dietpi_userdata/node-red/settings.js{,.bak}
+					for f in /mnt/dietpi_userdata/node-red/settings.js{,.bak}
+					do
+						Restrict_Config_File "$f" nodered 0600
+					done
 					G_EXEC sed --follow-symlinks -i '/^module\.exports[[:blank:]]*=[[:blank:]]*{/r /dev/stdin' /mnt/dietpi_userdata/node-red/settings.js << _EOF_
     // DietPi: Password protect the editor and admin API. The initial password is the global software password. To change it, generate a new hash via "node-red-admin hash-pw".
     // See: https://nodered.org/docs/user-guide/runtime/securing-node-red#editor--admin-api-security
@@ -3359,17 +3389,11 @@ _EOF_
 		# Node-RED: Make the settings file and its backup accessible by the service user only, aligned with fresh installs. They can contain the password hash and other secrets.
 		for f in /mnt/dietpi_userdata/node-red/settings.js{,.bak}
 		do
-			[[ -f $f ]] || continue
-			G_DIETPI-NOTIFY 2 "Applying mode 0600 to $f"
-			G_EXEC chmod 0600 "$f"
+			Restrict_Config_File "$f" nodered 0600
 		done
 
 		# PaperMC: Make the config file, which contains the RCON password, accessible by the service user only, aligned with fresh installs
-		if [[ -f '/mnt/dietpi_userdata/papermc/server.properties' ]]
-		then
-			G_DIETPI-NOTIFY 2 'Applying mode 0600 to PaperMC config file'
-			G_EXEC chmod 0600 /mnt/dietpi_userdata/papermc/server.properties
-		fi
+		Restrict_Config_File /mnt/dietpi_userdata/papermc/server.properties papermc 0600
 
 		# O!MPD: Make the config file, which contains the database password, accessible by the webserver user only, aligned with fresh installs
 		if [[ -f '/var/www/ompd/include/config.local.inc.php' ]]
@@ -3381,9 +3405,7 @@ _EOF_
 		# Deluge: Make the web UI config file and its backup, which contain the password hash, accessible by the service user only, aligned with fresh installs and how Deluge saves it
 		for f in /mnt/dietpi_userdata/deluge/.config/deluge/web.conf{,.bak}
 		do
-			[[ -f $f ]] || continue
-			G_DIETPI-NOTIFY 2 "Applying mode 0600 to Deluge config file $f"
-			G_EXEC chmod 0600 "$f"
+			Restrict_Config_File "$f" debian-deluged 0600
 		done
 
 		# YaCy: Make the settings directory, which contains the admin password hash, accessible by root only, aligned with fresh installs
@@ -3419,6 +3441,39 @@ _EOF_
 	then
 		G_DIETPI-NOTIFY 2 'Applying irreversible shutdown to Audiophonics Pi-SPC power button script'
 		G_EXEC sed --follow-symlinks -i 's/^systemctl start poweroff\.target$/systemctl --job-mode=replace-irreversibly start poweroff.target/' /var/lib/dietpi/dietpi-software/installed/pi-spc/sds.sh
+	fi
+}
+
+Patch_10_11()
+{
+	# Software updates, migrations and patches
+	if [[ -f '/boot/dietpi/.installed' ]]
+	then
+		# Recheck config files changed by the v10.10 update. If one is a symlink not owned by root, the linked file may have been changed instead.
+		local i file user mode owner target text
+		for i in '/var/www/wordpress/wp-config.php www-data 0640 0:www-data' '/mnt/dietpi_userdata/node-red/settings.js nodered 0600' '/mnt/dietpi_userdata/node-red/settings.js.bak nodered 0600' '/mnt/dietpi_userdata/papermc/server.properties papermc 0600' '/mnt/dietpi_userdata/deluge/.config/deluge/web.conf debian-deluged 0600' '/mnt/dietpi_userdata/deluge/.config/deluge/web.conf.bak debian-deluged 0600'
+		do
+			read -r file user mode owner <<< "$i"
+			# Skip the special handling if the v10.10 patch has been applied in this run, which does not change linked files anymore, or if the linked file has different permissions
+			if [[ " ${aCONFIG_SYMLINKS[*]} " == *" $file "* || ! -L $file || ! -f $file || $(stat -c '%u' "$file") == 0 || $(stat -Lc '0%a' "$file") != "$mode" ]] || [[ $owner && $(stat -Lc '%u:%G' "$file") != "$owner" ]]
+			then
+				Restrict_Config_File "$file" "$user" "$mode" "$owner"
+				continue
+			fi
+			target=$(readlink -f "$file")
+			target=${target//[^[:alnum:]\/._-]/?}
+			text="its mode to $mode"
+			[[ $owner ]] && text="its owner to $owner and $text"
+			# The v10.10 update created this backup when password protection was enabled
+			[[ $file == *'/settings.js.bak' ]] && text+=", and may have overwritten it with the Node-RED settings, owned by \"$user\""
+			G_WHIP_MSG "[WARNING] Unexpected symlink
+\n$file is a symlink which is not owned by root. It points to:
+- $target
+\nThe DietPi v10.10 update, or a reinstall of the related software, may have changed $text.
+\nIf you created this symlink, please apply root ownership to it:
+- chown -h 0:0 $file
+\nIf you do not know where it comes from, please check and restore the content, owner and mode of the linked file, remove the symlink, change all passwords and keys the linked file contains, and check your system for other unexpected changes."
+		done
 	fi
 }
 
