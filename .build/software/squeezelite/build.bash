@@ -103,6 +103,8 @@ SystemCallErrorNumber=EPERM
 [Install]
 WantedBy=multi-user.target
 _EOF_
+# ARMv6 Bookworm/Trixie and ARMv7 Bookworm: libmad0 and libx264 require an executable stack
+[[ ( $G_HW_ARCH_NAME == 'armv6l' && $G_DISTRO -le 8 ) || ( $G_HW_ARCH_NAME == 'armv7l' && $G_DISTRO == 7 ) ]] && G_EXEC sed --follow-symlinks -i '/^MemoryDenyWriteExecute=1/d' "$DIR/lib/systemd/system/squeezelite.service"
 
 # - postinst
 cat << '_EOF_' > "$DIR/DEBIAN/postinst" || exit 1
