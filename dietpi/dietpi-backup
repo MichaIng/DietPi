@@ -135,24 +135,25 @@ _EOF_
 		NFS=0
 		Check_Supported_Directory_Location || return 1
 
-		# Rotate backups with more than 1 shall be kept
+		# If more than 1 backup shall be kept, create the new one in "data_tmp" and rotate the archive only after it has finished. A failed or aborted backup hence leaves the others untouched, and the next one continues in "data_tmp".
+		local dir='data' reuse='data' free=1
 		if (( $AMOUNT > 1 ))
 		then
-			G_DIETPI-NOTIFY 2 'Rotating backup archive'
-			if [[ -d $FP_TARGET/data_$AMOUNT ]]
-			then
-				[[ -d $FP_TARGET/data_tmp ]] && G_EXEC rm -R "$FP_TARGET/data_tmp" # Failsafe
-				G_EXEC mv "$FP_TARGET/data_$AMOUNT" "$FP_TARGET/data_tmp"
-			fi
+			dir='data_tmp' reuse='data_tmp'
+			# Get first unused backup number
 			if [[ -d $FP_TARGET/data ]]
 			then
-				for ((i=$AMOUNT-1;i>1;i--))
+				for ((free=2;free<=$AMOUNT;free++))
 				do
-					[[ -d $FP_TARGET/data_$i ]] && G_EXEC mv "$FP_TARGET/data_$i" "$FP_TARGET/data_$((i+1))"
+					[[ -d $FP_TARGET/data_$free ]] || break
 				done
-				G_EXEC mv "$FP_TARGET/data" "$FP_TARGET/data_2"
 			fi
-			[[ -d $FP_TARGET/data_tmp ]] && G_EXEC mv "$FP_TARGET/data_tmp" "$FP_TARGET/data"
+			# If there is none, overwrite the oldest backup, but do not touch it before all checks have passed
+			[[ $free -gt $AMOUNT && ! -d $FP_TARGET/data_tmp ]] && reuse=data_$AMOUNT
+
+		elif [[ -d $FP_TARGET/data_tmp ]]
+		then
+			G_EXEC_DESC='Removing unfinished backup from when more than 1 was kept' G_EXEC rm -R "$FP_TARGET/data_tmp"
 		fi
 
 		# Remove backups above selected amount
@@ -165,7 +166,10 @@ _EOF_
 		done
 
 		# Generate target directory if missing
-		[[ -d $FP_TARGET/data ]] || G_EXEC mkdir -p "$FP_TARGET/data"
+		[[ -d $FP_TARGET/$reuse ]] || G_EXEC mkdir -p "$FP_TARGET/$reuse"
+
+		# Check for write access before stopping services
+		G_EXEC touch "$FP_TARGET"
 
 		/boot/dietpi/dietpi-services stop
 
@@ -179,25 +183,31 @@ _EOF_
 		Create_Filter_Include_Exclude
 
 		# In case of multiple backups, instead of copying all files, create those as hard links (not symlinks) to the last recent backup which did not change, reducing transfer time and effective disk usage: https://manpages.debian.org/rsync#link-dest=DIR
-		[[ -d $FP_TARGET/data_2 ]] && aRSYNC_RUN_OPTIONS_BACKUP+=('--link-dest=../data_2')
+		if (( $AMOUNT > 1 ))
+		then
+			for i in 'data' 'data_2'
+			do
+				[[ -d $FP_TARGET/$i ]] && aRSYNC_RUN_OPTIONS_BACKUP+=("--link-dest=../$i") && break
+			done
+		fi
 
 		# Free space check
 		if (( $SPACE_CHECK ))
 		then
 			G_DIETPI-NOTIFY 2 'Checking for sufficient disk space via rsync dry-run, please wait...'
-			local old_backup_size=$(du -sB1 "$FP_TARGET/data" | mawk '{print $1}') # Actual disk usage in bytes
+			local old_backup_size=$(du -sB1 "$FP_TARGET/$reuse" | mawk '{print $1}') # Actual disk usage in bytes
 			# - Dry run to obtain transferred data size
-			rsync --dry-run --stats "${aRSYNC_RUN_OPTIONS_BACKUP[@]}" "$FP_SOURCE" "$FP_TARGET/data/" > .dietpi-backup_result
+			rsync --dry-run --stats "${aRSYNC_RUN_OPTIONS_BACKUP[@]}" "$FP_SOURCE" "$FP_TARGET/$reuse/" > .dietpi-backup_result
 			local new_backup_size=$(grep -m1 '^Total file size:' .dietpi-backup_result | sed 's/[^0-9]*//g') # Apparent data size without block size related overhead
 			local total_file_count=$(mawk '/^Number of files:/{print $6;exit}' .dietpi-backup_result | sed 's/[^0-9]*//g')
 			local total_folder_count=$(mawk '/^Number of files:/{print $8;exit}' .dietpi-backup_result | sed 's/[^0-9]*//g')
 			rm .dietpi-backup_result
 			local target_fs_blocksize=4096 # In case of NFS, apply fixed 4096 bytes block size, as "stat -fc '%s'" reports a very large network/protocol transfer-related size.
-			(( $NFS )) || target_fs_blocksize=$(stat -fc '%s' "$FP_TARGET/data")
+			(( $NFS )) || target_fs_blocksize=$(stat -fc '%s' "$FP_TARGET/$reuse")
 			new_backup_size=$(( $new_backup_size + ( $total_file_count + $total_folder_count ) * $target_fs_blocksize )) # Add one block size for each file + dir as worst case result
 			local end_result=$(( ( $new_backup_size - $old_backup_size ) / 1024**2 + 1 )) # bytes => MiB rounded up
 			# - Perform check
-			if ! G_CHECK_FREESPACE "$FP_TARGET/data" "$end_result"
+			if ! G_CHECK_FREESPACE "$FP_TARGET/$reuse" "$end_result"
 			then
 				G_WHIP_BUTTON_OK_TEXT='Ignore'
 				G_WHIP_BUTTON_CANCEL_TEXT='Exit'
@@ -212,23 +222,40 @@ However, this check is a rough estimation in reasonable time, thus it could be m
 			fi
 		fi
 
+		[[ $reuse == "$dir" ]] || G_EXEC mv "$FP_TARGET/$reuse" "$FP_TARGET/$dir"
+
 		G_DIETPI-NOTIFY 2 "Backup to $FP_TARGET in progress, please wait..."
 
 		# Init log file
 		echo -e "Backup log from $(Print_Date)\n" > "$FP_TARGET/$FP_LOG"
 		echo -e "$(Print_Date)  Backup starting" >> "$FP_TARGET/$FP_STATS"
 
-		rsync "${aRSYNC_RUN_OPTIONS_BACKUP[@]}" -v --log-file="$FP_TARGET/$FP_LOG" "$FP_SOURCE" "$FP_TARGET/data/"
+		rsync "${aRSYNC_RUN_OPTIONS_BACKUP[@]}" -v --log-file="$FP_TARGET/$FP_LOG" "$FP_SOURCE" "$FP_TARGET/$dir/"
 		EXIT_CODE=$?
 
 		# Manually backup /etc/debian_version, since it can have same size and mtime between different Debian versions, hence backing up e.g. a Trixie system onto an existing Bookworm backup won't include this critical file.
 		# - The alternative would be "-c" to compare checksums, but this can increases the duration significantly.
-		G_EXEC cp "${FP_SOURCE}etc/debian_version" "$FP_TARGET/data/etc/debian_version"
+		G_EXEC cp "${FP_SOURCE}etc/debian_version" "$FP_TARGET/$dir/etc/debian_version"
 
 		# touch target directory to show the correct last update timestamp when restoring one of multiple backups from the archive. This needs to be done after the backup since it applies the root / timestamps.
-		G_EXEC touch "$FP_TARGET/data"
+		G_EXEC touch "$FP_TARGET/$dir"
 
 		/boot/dietpi/dietpi-services start
+
+		# Rotate the archive if rsync went through all files. Exit code 24 means that files were removed from the source during the transfer, 23 that some could not be transferred. The latter can repeat with every backup, e.g. due to a single unreadable file, and must not stop the archive from getting newer.
+		if [[ $AMOUNT -gt 1 && $EXIT_CODE =~ ^(0|23|24)$ ]]
+		then
+			G_DIETPI-NOTIFY 2 'Rotating backup archive'
+			# All numbers are still in use if the amount was lowered after a failed backup
+			(( $free > $AMOUNT )) && free=$AMOUNT
+			[[ $free -gt 1 && -d $FP_TARGET/data_$free ]] && G_EXEC rm -R "$FP_TARGET/data_$free"
+			for ((i=$free;i>2;i--))
+			do
+				G_EXEC mv "$FP_TARGET/data_$((i-1))" "$FP_TARGET/data_$i"
+			done
+			(( $free > 1 )) && G_EXEC mv "$FP_TARGET/data" "$FP_TARGET/data_2"
+			G_EXEC mv "$FP_TARGET/data_tmp" "$FP_TARGET/data"
+		fi
 
 		G_DIETPI-NOTIFY -1 "$EXIT_CODE" "$G_PROGRAM_NAME: Backup"
 		if (( $EXIT_CODE == 0 )); then
