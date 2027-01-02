@@ -18,7 +18,7 @@ case $G_DISTRO in
 esac
 for i in "${adeps[@]}"
 do
-	dpkg-query -s "$i" &> /dev/null && continue
+	dpkg-query -s "$i" 2> /dev/null | grep -q '^Status: install ok installed$' && continue
 	Error_Exit "Expected dependency package was not installed: $i"
 done
 
@@ -69,6 +69,36 @@ After=network-online.target sound.target
 User=squeezelite
 EnvironmentFile=/etc/default/squeezelite
 ExecStart=/usr/bin/squeezelite $ARGS
+
+# Hardening
+ProtectSystem=strict
+ProtectHome=1
+PrivateTmp=1
+# Allow access to ALSA devices only: "char-alsa" would not match if the kernel module is loaded after service start, hence use the static major device number.
+DevicePolicy=closed
+DeviceAllow=char-116 rw
+ProtectProc=invisible
+ProtectKernelTunables=1
+ProtectKernelModules=1
+ProtectKernelLogs=1
+ProtectControlGroups=1
+ProtectClock=1
+ProtectHostname=1
+NoNewPrivileges=1
+CapabilityBoundingSet=
+RestrictNamespaces=1
+RestrictRealtime=1
+RestrictSUIDSGID=1
+LockPersonality=1
+MemoryDenyWriteExecute=1
+NoExecPaths=/
+ExecPaths=/usr/bin/squeezelite /usr/lib -/usr/local/lib
+UMask=0077
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources @aio @keyring
+SystemCallErrorNumber=EPERM
 
 [Install]
 WantedBy=multi-user.target
